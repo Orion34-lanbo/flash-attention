@@ -176,9 +176,8 @@ class FlashAttentionForwardSm100:
         self.is_split_kv = is_split_kv
         self.pack_gqa = pack_gqa
         self.q_subtile_factor = q_subtile_factor
-        assert not (self.is_split_kv and self.head_dim_v_padded >= 192), (
-            "SplitKV is not supported for hdim >= 192"
-        )
+        # SplitKV for hdim >= 192 is primarily used as a correctness path for now.
+        # Performance tuning remains separate from the dedicated hd256 kernel.
         self.score_mod = score_mod
         self.mask_mod = mask_mod
         self.vec_size: cutlass.Constexpr = getattr(

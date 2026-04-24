@@ -283,6 +283,70 @@ def _resolve_causal_local_window(causal, window_size_left, window_size_right, ma
         local = False
     return causal, local, window_size_left, window_size_right
 
+
+def _cu_seqlens_to_lengths(cu_seqlens: torch.Tensor) -> torch.Tensor:
+    return cu_seqlens[1:] - cu_seqlens[:-1]
+
+
+def _cu_seqlens_to_offsets_list(cu_seqlens: torch.Tensor) -> list[int]:
+    cu_seqlens_host = cu_seqlens.detach().cpu() if cu_seqlens.is_cuda else cu_seqlens
+    return [int(x) for x in cu_seqlens_host.tolist()]
+
+
+def _pad_varlen_tensor(x: torch.Tensor, cu_seqlens: torch.Tensor, max_seqlen: int) -> torch.Tensor:
+    batch_size = cu_seqlens.shape[0] - 1
+    x_padded = x.new_zeros((batch_size, max_seqlen, *x.shape[1:]))
+    offsets = _cu_seqlens_to_offsets_list(cu_seqlens)
+    for batch_idx in range(batch_size):
+        start, end = offsets[batch_idx], offsets[batch_idx + 1]
+        if start < end:
+            x_padded[batch_idx, : end - start].copy_(x[start:end])
+    return x_padded
+
+
+def _unpad_padded_output(x: torch.Tensor, cu_seqlens: torch.Tensor) -> torch.Tensor:
+    pieces = []
+    batch_size = cu_seqlens.shape[0] - 1
+    offsets = _cu_seqlens_to_offsets_list(cu_seqlens)
+    for batch_idx in range(batch_size):
+        start, end = offsets[batch_idx], offsets[batch_idx + 1]
+        if start < end:
+            pieces.append(x[batch_idx, : end - start])
+    return torch.cat(pieces, dim=0) if pieces else x.new_empty((0, *x.shape[2:]))
+
+
+def _unpad_padded_lse(lse: torch.Tensor, cu_seqlens: torch.Tensor) -> torch.Tensor:
+    offsets = _cu_seqlens_to_offsets_list(cu_seqlens)
+    total_q = offsets[-1]
+    lse_unpad = lse.new_empty((lse.shape[1], total_q))
+    for batch_idx in range(cu_seqlens.shape[0] - 1):
+        start, end = offsets[batch_idx], offsets[batch_idx + 1]
+        if start < end:
+            lse_unpad[:, start:end] = lse[batch_idx, :, : end - start]
+    return lse_unpad
+
+
+def _pad_varlen_split_output(x: torch.Tensor, cu_seqlens: torch.Tensor, max_seqlen: int) -> torch.Tensor:
+    batch_size = cu_seqlens.shape[0] - 1
+    x_padded = x.new_zeros((x.shape[0], batch_size, max_seqlen, *x.shape[2:]))
+    offsets = _cu_seqlens_to_offsets_list(cu_seqlens)
+    for batch_idx in range(batch_size):
+        start, end = offsets[batch_idx], offsets[batch_idx + 1]
+        if start < end:
+            x_padded[:, batch_idx, : end - start].copy_(x[:, start:end])
+    return x_padded
+
+
+def _pad_varlen_split_lse(x: torch.Tensor, cu_seqlens: torch.Tensor, max_seqlen: int) -> torch.Tensor:
+    batch_size = cu_seqlens.shape[0] - 1
+    x_padded = x.new_zeros((x.shape[0], batch_size, x.shape[1], max_seqlen))
+    offsets = _cu_seqlens_to_offsets_list(cu_seqlens)
+    for batch_idx in range(batch_size):
+        start, end = offsets[batch_idx], offsets[batch_idx + 1]
+        if start < end:
+            x_padded[:, batch_idx, :, : end - start].copy_(x[:, :, start:end])
+    return x_padded
+
 def _flash_attn_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -510,8 +574,13 @@ def _flash_attn_fwd(
     if intra_wg_overlap is None:
         intra_wg_overlap = fwd_cfg.intra_wg_overlap
 
-    # TODO: fix GQA + SplitKV + non-varlen
-    if pack_gqa and num_splits != 1 and cu_seqlens_q is None:
+    # TODO: fix GQA + SplitKV + non-varlen on the generic SM100 path.
+    if (
+        pack_gqa
+        and num_splits != 1
+        and cu_seqlens_q is None
+        and not (arch // 10 == 10 and head_dim == 256 and head_dim_v == 256)
+    ):
         pack_gqa = False
     
     if pack_gqa and qv is not None and 128 % qhead_per_kvhead != 0:
@@ -535,8 +604,24 @@ def _flash_attn_fwd(
     total_mblocks = batch_size * num_head_kv * num_m_blocks
     num_n_blocks = (seqlen_k_loaded + tile_n - 1) // tile_n
     num_SMs = 132 if is_fake_mode() else torch.cuda.get_device_properties(device).multi_processor_count
-    if num_splits < 1:
+    auto_num_splits = num_splits < 1
+    if auto_num_splits:
         num_splits = num_splits_heuristic(total_mblocks, num_SMs, num_n_blocks, 128)
+
+    if arch // 10 == 10 and head_dim == 256 and head_dim_v == 256 and num_splits > 1:
+        # The dedicated hd256 2CTA kernel is already saturated on decode / MTP-style
+        # shapes where the packed Q footprint fits in a single M block. Reusing the
+        # generic split heuristic here oversplits long-context decode workloads and
+        # lowers effective KV bandwidth. Keep explicit user-provided split counts, but
+        # bias the automatic path toward split=1 for these single-M-block shapes.
+        if auto_num_splits and num_m_blocks == 1:
+            num_splits = 1
+        # Keep split count aligned with the effective K/V length when the cache is paged.
+        # This avoids generating empty splits from over-allocated page caches.
+        max_seqlen_k_for_split = max_seqlen_k
+        if page_table is not None and seqused_k is not None and not is_fake_mode():
+            max_seqlen_k_for_split = int(seqused_k.max().item())
+        num_splits = min(num_splits, max(1, math.ceil(max_seqlen_k_for_split / tile_n)))
 
     # SplitKV uses float32 partial output, which doubles the O buffer size
     # in shared memory, causing OOM for diff-headdim (192, 128)
@@ -569,8 +654,12 @@ def _flash_attn_fwd(
         and (tile_m % qhead_per_kvhead == 0 or not pack_gqa)
     )
 
-    # hd=256 2CTA forward uses dedicated kernel (SM100 only)
-    use_dedicated_hd256_kernel = arch // 10 == 10 and head_dim == 256 and head_dim_v == 256
+    # hd=256 2CTA forward uses the dedicated kernel on SM100.
+    use_dedicated_hd256_kernel = (
+        arch // 10 == 10
+        and head_dim == 256
+        and head_dim_v == 256
+    )
     use_2cta_instrs = use_2cta_instrs or use_dedicated_hd256_kernel
 
     if softcap is not None:
@@ -855,10 +944,8 @@ def _flash_attn_fwd(
                         "SM100 forward with head_dim=256 does not support block sparsity"
                     assert learnable_sink is None, \
                         "SM100 forward with head_dim=256 does not support learnable_sink"
-                    assert seqused_q is None and seqused_k is None, \
-                        "SM100 forward with head_dim=256 does not support seqused_q/seqused_k"
-                    # pack_gqa is an auto-selected optimization; disable it for hd256 kernel
-                    pack_gqa = False
+                    assert page_size in [None, 128], \
+                        "SM100 forward with head_dim=256 only supports paged KV when page_size == 128"
 
                 flash_fwd_obj_cls = (
                     BlackwellFusedMultiHeadAttentionForward
@@ -2146,6 +2233,7 @@ def flash_attn_varlen_func(
     pack_gqa: Optional[bool] = None,
     deterministic: bool = False,
     score_mod: Optional[Callable] = None,
+    score_mod_bwd: Optional[Callable] = None,
     aux_tensors: Optional[list] = None,
     return_lse: bool = False,
 ):
@@ -2186,6 +2274,7 @@ def flash_attn_varlen_func(
         pack_gqa,
         deterministic,
         score_mod,
+        score_mod_bwd,
         aux_tensors,
         return_lse,
     )

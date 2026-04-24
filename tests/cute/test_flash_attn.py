@@ -305,14 +305,6 @@ def test_flash_attn_output(
                 continue
             if IS_SM100 and (d >= 192 and dv >= 192) and not (d == 256 and dv == 256):
                 continue
-            # TODO(wangsiyu): SM100 head_dim=256 2CTA kernel does not support pack_gqa yet.
-            # pack_gqa=None means auto-enable for GQA/MQA (qhead_per_kvhead > 1)
-            # Remove this when support is added.
-            if d == 256 and IS_SM100:
-                if pack_gqa is True:
-                    continue
-                if pack_gqa is None and mha_type != "mha":
-                    continue
             out, lse = flash_attn_func(
                 q,
                 k,
@@ -556,7 +548,10 @@ def test_flash_attn_varlen_output(
         if zero_lengths_q or zero_lengths_k:
             pytest.skip("SM100 head_dim=256 2CTA kernel does not support zero-length sequences yet")
         if not unpad_q or not unpad_kv:
-            pytest.skip("SM100 head_dim=256 2CTA kernel does not support seqused_q/seqused_k mode yet (requires unpad_q=True and unpad_kv=True)")
+            pytest.skip(
+                "SM100 head_dim=256 generic matrix still requires unpad_q=True and unpad_kv=True; "
+                "seqused_q coverage exists in dedicated hd256 tests, while seqused_k remains unsupported here"
+            )
     if (
         causal or local
     ):  # Right now reference only supports causal attention with seqlen_k == seqlen_q
@@ -772,14 +767,6 @@ def test_flash_attn_varlen_output(
             # SplitKV not supported on SM90 - skip this iteration
             if IS_SM90 and num_splits > 1:
                 continue
-            # TODO(wangsiyu): SM100 head_dim=256 2CTA kernel does not support pack_gqa yet.
-            # pack_gqa=None means auto-enable for GQA/MQA (qhead_per_kvhead > 1)
-            # Remove this when support is added.
-            if d == 256 and IS_SM100:
-                if pack_gqa is True:
-                    continue
-                if pack_gqa is None and mha_type != "mha":
-                    continue
             out_unpad, lse = flash_attn_varlen_func(
                 q_unpad if unpad_q else q,
                 k_unpad if unpad_kv else k,
@@ -1785,9 +1772,1104 @@ def test_flash_attn_paged_deepseek(seqlen_q, page_size):
     if is_fake_mode():
         return
 
-    print(f"Output max diff: {(out - out_ref).abs().max().item()}")
-    print(f"Output mean diff: {(out - out_ref).abs().mean().item()}")
-    assert torch.equal(out, out_ref)
+    torch.testing.assert_close(out, out_ref, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("seqlen_q", [1, 64, 256])
+@pytest.mark.parametrize("seqlen_k", [1, 127, 128, 129, 257])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_paged_hd256_page128(seqlen_q, seqlen_k, causal, dtype):
+    if not IS_SM100:
+        pytest.skip("dedicated head_dim=256 paged KV is only supported on SM100")
+    device = "cuda"
+    d = 256
+    nheads = 8
+    batch_size = 2
+    page_size = 128
+
+    torch.random.manual_seed(0)
+    q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype)
+    v = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype)
+
+    out_ref, _ = flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        causal=causal,
+        num_splits=1,
+    )
+
+    num_pages_per_seq = (seqlen_k + page_size - 1) // page_size
+    num_blocks = batch_size * num_pages_per_seq * 3
+    page_table = rearrange(
+        torch.randperm(num_blocks, dtype=torch.int32, device=device)[: batch_size * num_pages_per_seq],
+        "(b p) -> b p",
+        b=batch_size,
+    )
+    k_cache_paged = torch.zeros(num_blocks, page_size, nheads, d, device=device, dtype=dtype)
+    v_cache_paged = torch.zeros_like(k_cache_paged)
+    for batch_idx in range(batch_size):
+        for page in range(num_pages_per_seq):
+            page_idx = page_table[batch_idx, page]
+            start = page * page_size
+            end = min(start + page_size, seqlen_k)
+            if start < end:
+                k_cache_paged[page_idx, : end - start] = k[batch_idx, start:end]
+                v_cache_paged[page_idx, : end - start] = v[batch_idx, start:end]
+    cache_seqlens = torch.full((batch_size,), seqlen_k, dtype=torch.int32, device=device)
+
+    out, _ = flash_attn_varlen_func(
+        q,
+        k_cache_paged,
+        v_cache_paged,
+        seqused_k=cache_seqlens,
+        page_table=page_table,
+        causal=causal,
+        num_splits=1,
+    )
+
+    if is_fake_mode():
+        return
+
+    torch.testing.assert_close(out, out_ref, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("causal", [False, True])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_paged_hd256_page128_seqused_k(causal):
+    if not IS_SM100:
+        pytest.skip("dedicated head_dim=256 paged KV is only supported on SM100")
+    device = "cuda"
+    dtype = torch.bfloat16
+    d = 256
+    nheads = 8
+    batch_size = 3
+    seqlen_q = 64
+    page_size = 128
+    cache_seqlens = torch.tensor([1, 129, 257], dtype=torch.int32, device=device)
+    max_seqlen_k = int(cache_seqlens.max().item())
+
+    torch.random.manual_seed(0)
+    q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype)
+    q_unpad = rearrange(q, "b s h d -> (b s) h d")
+    cu_seqlens_q = torch.arange(batch_size + 1, device=device, dtype=torch.int32) * seqlen_q
+
+    k_unpad_parts = []
+    v_unpad_parts = []
+    num_pages_per_seq = (max_seqlen_k + page_size - 1) // page_size
+    num_blocks = batch_size * num_pages_per_seq * 3
+    page_table = rearrange(
+        torch.randperm(num_blocks, dtype=torch.int32, device=device)[: batch_size * num_pages_per_seq],
+        "(b p) -> b p",
+        b=batch_size,
+    )
+    k_cache_paged = torch.zeros(num_blocks, page_size, nheads, d, device=device, dtype=dtype)
+    v_cache_paged = torch.zeros_like(k_cache_paged)
+    cu_seqlens_k = torch.zeros(batch_size + 1, dtype=torch.int32, device=device)
+
+    for batch_idx in range(batch_size):
+        seqlen_k = int(cache_seqlens[batch_idx].item())
+        k_cur = torch.randn(seqlen_k, nheads, d, device=device, dtype=dtype)
+        v_cur = torch.randn(seqlen_k, nheads, d, device=device, dtype=dtype)
+        k_unpad_parts.append(k_cur)
+        v_unpad_parts.append(v_cur)
+        cu_seqlens_k[batch_idx + 1] = cu_seqlens_k[batch_idx] + seqlen_k
+        for page in range(num_pages_per_seq):
+            page_idx = page_table[batch_idx, page]
+            start = page * page_size
+            end = min(start + page_size, seqlen_k)
+            if start < end:
+                k_cache_paged[page_idx, : end - start] = k_cur[start:end]
+                v_cache_paged[page_idx, : end - start] = v_cur[start:end]
+
+    k_unpad = torch.cat(k_unpad_parts, dim=0)
+    v_unpad = torch.cat(v_unpad_parts, dim=0)
+    out_ref, _ = flash_attn_varlen_func(
+        q_unpad,
+        k_unpad,
+        v_unpad,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        causal=causal,
+        num_splits=1,
+    )
+
+    out, _ = flash_attn_varlen_func(
+        q_unpad,
+        k_cache_paged,
+        v_cache_paged,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=seqlen_q,
+        seqused_k=cache_seqlens,
+        page_table=page_table,
+        causal=causal,
+        num_splits=1,
+    )
+
+    if is_fake_mode():
+        return
+
+    torch.testing.assert_close(out, out_ref, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("seqlen_q", [1, 64])
+@pytest.mark.parametrize("seqlen_k", [1, 257])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_hd256_splitkv_dense(seqlen_q, seqlen_k, causal, dtype):
+    if not IS_SM100:
+        pytest.skip("dedicated head_dim=256 split KV is only supported on SM100")
+    device = "cuda"
+    d = 256
+    nheads = 8
+    batch_size = 2
+    num_splits = 4
+
+    torch.random.manual_seed(0)
+    q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype)
+    v = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype)
+
+    out_ref, lse_ref = flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        causal=causal,
+        num_splits=1,
+    )
+    out, lse = flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        causal=causal,
+        num_splits=num_splits,
+    )
+
+    if is_fake_mode():
+        return
+
+    torch.testing.assert_close(out, out_ref, rtol=0, atol=5e-3, equal_nan=True)
+    if lse is not None and lse_ref is not None:
+        torch.testing.assert_close(lse, lse_ref, rtol=0, atol=5e-3, equal_nan=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("seqlen_q", [1, 64])
+@pytest.mark.parametrize("seqlen_k", [1, 257])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_paged_hd256_page128_splitkv(seqlen_q, seqlen_k, causal, dtype):
+    if not IS_SM100:
+        pytest.skip("dedicated head_dim=256 split KV is only supported on SM100")
+    device = "cuda"
+    d = 256
+    nheads = 8
+    batch_size = 2
+    page_size = 128
+    num_splits = 4
+
+    torch.random.manual_seed(0)
+    q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype)
+    v = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype)
+
+    out_ref, lse_ref = flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        causal=causal,
+        num_splits=1,
+    )
+
+    num_pages_per_seq = (seqlen_k + page_size - 1) // page_size
+    num_blocks = batch_size * max(1, num_pages_per_seq) * 3
+    page_table = rearrange(
+        torch.randperm(num_blocks, dtype=torch.int32, device=device)[: batch_size * num_pages_per_seq],
+        "(b p) -> b p",
+        b=batch_size,
+    )
+    k_cache_paged = torch.zeros(num_blocks, page_size, nheads, d, device=device, dtype=dtype)
+    v_cache_paged = torch.zeros_like(k_cache_paged)
+    for batch_idx in range(batch_size):
+        for page in range(num_pages_per_seq):
+            page_idx = page_table[batch_idx, page]
+            start = page * page_size
+            end = min(start + page_size, seqlen_k)
+            if start < end:
+                k_cache_paged[page_idx, : end - start] = k[batch_idx, start:end]
+                v_cache_paged[page_idx, : end - start] = v[batch_idx, start:end]
+    cache_seqlens = torch.full((batch_size,), seqlen_k, dtype=torch.int32, device=device)
+
+    out, lse = flash_attn_varlen_func(
+        q,
+        k_cache_paged,
+        v_cache_paged,
+        seqused_k=cache_seqlens,
+        page_table=page_table,
+        causal=causal,
+        num_splits=num_splits,
+    )
+
+    if is_fake_mode():
+        return
+
+    torch.testing.assert_close(out, out_ref, rtol=0, atol=5e-3, equal_nan=True)
+    if lse is not None and lse_ref is not None:
+        torch.testing.assert_close(lse, lse_ref, rtol=0, atol=5e-3, equal_nan=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("seqlen_q", [1, 64])
+@pytest.mark.parametrize("seqlen_k", [257])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_hd256_splitkv_dense_batch1(seqlen_q, seqlen_k, causal, dtype):
+    if not IS_SM100:
+        pytest.skip("dedicated head_dim=256 split KV is only supported on SM100")
+    device = "cuda"
+    d = 256
+    nheads = 8
+    batch_size = 1
+    num_splits = 4
+
+    torch.random.manual_seed(0)
+    q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype)
+    v = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype)
+
+    out_ref, lse_ref = flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        causal=causal,
+        num_splits=1,
+    )
+    out, lse = flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        causal=causal,
+        num_splits=num_splits,
+    )
+
+    if is_fake_mode():
+        return
+
+    torch.testing.assert_close(out, out_ref, rtol=0, atol=5e-3, equal_nan=True)
+    if lse is not None and lse_ref is not None:
+        torch.testing.assert_close(lse, lse_ref, rtol=0, atol=5e-3, equal_nan=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("seqlen_q", [1, 64])
+@pytest.mark.parametrize("seqlen_k", [257])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_paged_hd256_page128_splitkv_batch1(seqlen_q, seqlen_k, causal, dtype):
+    if not IS_SM100:
+        pytest.skip("dedicated head_dim=256 split KV is only supported on SM100")
+    device = "cuda"
+    d = 256
+    nheads = 8
+    batch_size = 1
+    page_size = 128
+    num_splits = 4
+
+    torch.random.manual_seed(0)
+    q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype)
+    v = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype)
+
+    out_ref, lse_ref = flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        causal=causal,
+        num_splits=1,
+    )
+
+    num_pages_per_seq = (seqlen_k + page_size - 1) // page_size
+    num_blocks = batch_size * max(1, num_pages_per_seq) * 3
+    page_table = rearrange(
+        torch.randperm(num_blocks, dtype=torch.int32, device=device)[: batch_size * num_pages_per_seq],
+        "(b p) -> b p",
+        b=batch_size,
+    )
+    k_cache_paged = torch.zeros(num_blocks, page_size, nheads, d, device=device, dtype=dtype)
+    v_cache_paged = torch.zeros_like(k_cache_paged)
+    for batch_idx in range(batch_size):
+        for page in range(num_pages_per_seq):
+            page_idx = page_table[batch_idx, page]
+            start = page * page_size
+            end = min(start + page_size, seqlen_k)
+            if start < end:
+                k_cache_paged[page_idx, : end - start] = k[batch_idx, start:end]
+                v_cache_paged[page_idx, : end - start] = v[batch_idx, start:end]
+    cache_seqlens = torch.full((batch_size,), seqlen_k, dtype=torch.int32, device=device)
+
+    out, lse = flash_attn_varlen_func(
+        q,
+        k_cache_paged,
+        v_cache_paged,
+        seqused_k=cache_seqlens,
+        page_table=page_table,
+        causal=causal,
+        num_splits=num_splits,
+    )
+
+    if is_fake_mode():
+        return
+
+    torch.testing.assert_close(out, out_ref, rtol=0, atol=5e-3, equal_nan=True)
+    if lse is not None and lse_ref is not None:
+        torch.testing.assert_close(lse, lse_ref, rtol=0, atol=5e-3, equal_nan=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("mha_type", ["gqa", "mqa"])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("seqlen_q", [1, 64])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_hd256_pack_gqa_splitkv_dense(seqlen_q, causal, mha_type, dtype):
+    if not IS_SM100:
+        pytest.skip("dedicated head_dim=256 split KV is only supported on SM100")
+    device = "cuda"
+    d = 256
+    seqlen_k = 257
+    batch_size = 2
+    nheads = 8
+    nheads_kv = 2 if mha_type == "gqa" else 1
+    num_splits = 4
+
+    torch.random.manual_seed(0)
+    q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(batch_size, seqlen_k, nheads_kv, d, device=device, dtype=dtype)
+    v = torch.randn(batch_size, seqlen_k, nheads_kv, d, device=device, dtype=dtype)
+
+    out_ref, lse_ref = flash_attn_func(
+        q,
+        k,
+        v,
+        causal=causal,
+        pack_gqa=True,
+        num_splits=1,
+    )
+    out, lse = flash_attn_func(
+        q,
+        k,
+        v,
+        causal=causal,
+        pack_gqa=True,
+        num_splits=num_splits,
+    )
+
+    if is_fake_mode():
+        return
+
+    torch.testing.assert_close(out, out_ref, rtol=0, atol=5e-3, equal_nan=True)
+    if lse is not None and lse_ref is not None:
+        torch.testing.assert_close(lse, lse_ref, rtol=0, atol=5e-3, equal_nan=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("mha_type", ["gqa", "mqa"])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("seqlen_q", [1, 64])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_paged_hd256_pack_gqa_splitkv(seqlen_q, causal, mha_type, dtype):
+    if not IS_SM100:
+        pytest.skip("dedicated head_dim=256 split KV is only supported on SM100")
+    device = "cuda"
+    d = 256
+    seqlen_k = 257
+    batch_size = 2
+    page_size = 128
+    nheads = 8
+    nheads_kv = 2 if mha_type == "gqa" else 1
+    num_splits = 4
+
+    torch.random.manual_seed(0)
+    q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(batch_size, seqlen_k, nheads_kv, d, device=device, dtype=dtype)
+    v = torch.randn(batch_size, seqlen_k, nheads_kv, d, device=device, dtype=dtype)
+
+    out_ref, lse_ref = flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        causal=causal,
+        pack_gqa=True,
+        num_splits=1,
+    )
+
+    num_pages_per_seq = (seqlen_k + page_size - 1) // page_size
+    num_blocks = batch_size * num_pages_per_seq * 3
+    page_table = rearrange(
+        torch.randperm(num_blocks, dtype=torch.int32, device=device)[: batch_size * num_pages_per_seq],
+        "(b p) -> b p",
+        b=batch_size,
+    )
+    k_cache_paged = torch.zeros(num_blocks, page_size, nheads_kv, d, device=device, dtype=dtype)
+    v_cache_paged = torch.zeros_like(k_cache_paged)
+    for batch_idx in range(batch_size):
+        for page in range(num_pages_per_seq):
+            page_idx = page_table[batch_idx, page]
+            start = page * page_size
+            end = min(start + page_size, seqlen_k)
+            if start < end:
+                k_cache_paged[page_idx, : end - start] = k[batch_idx, start:end]
+                v_cache_paged[page_idx, : end - start] = v[batch_idx, start:end]
+    cache_seqlens = torch.full((batch_size,), seqlen_k, dtype=torch.int32, device=device)
+
+    out, lse = flash_attn_varlen_func(
+        q,
+        k_cache_paged,
+        v_cache_paged,
+        seqused_k=cache_seqlens,
+        page_table=page_table,
+        causal=causal,
+        pack_gqa=True,
+        num_splits=num_splits,
+    )
+
+    if is_fake_mode():
+        return
+
+    torch.testing.assert_close(out, out_ref, rtol=0, atol=5e-3, equal_nan=True)
+    if lse is not None and lse_ref is not None:
+        torch.testing.assert_close(lse, lse_ref, rtol=0, atol=5e-3, equal_nan=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("mha_type", ["gqa", "mqa"])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("seqlen_q", [1, 64])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_hd256_pack_gqa_dense(seqlen_q, causal, mha_type, dtype):
+    if not IS_SM100:
+        pytest.skip("dedicated head_dim=256 pack_gqa is only supported on SM100")
+    device = "cuda"
+    d = 256
+    seqlen_k = 257
+    batch_size = 2
+    nheads = 8
+    nheads_kv = 2 if mha_type == "gqa" else 1
+
+    torch.random.manual_seed(0)
+    q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(batch_size, seqlen_k, nheads_kv, d, device=device, dtype=dtype)
+    v = torch.randn(batch_size, seqlen_k, nheads_kv, d, device=device, dtype=dtype)
+
+    out_ref, lse_ref = flash_attn_func(
+        q,
+        k,
+        v,
+        causal=causal,
+        pack_gqa=False,
+        num_splits=1,
+    )
+    out, lse = flash_attn_func(
+        q,
+        k,
+        v,
+        causal=causal,
+        pack_gqa=True,
+        num_splits=1,
+    )
+
+    if is_fake_mode():
+        return
+
+    torch.testing.assert_close(out, out_ref, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("mha_type", ["gqa", "mqa"])
+@pytest.mark.parametrize("causal", [False, True])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_hd256_pack_gqa_varlen_q(causal, mha_type, dtype):
+    if not IS_SM100:
+        pytest.skip("dedicated head_dim=256 pack_gqa is only supported on SM100")
+    device = "cuda"
+    d = 256
+    seqlen_k = 257
+    q_seqlens = [1, 17, 64]
+    max_seqlen_q = max(q_seqlens)
+    batch_size = len(q_seqlens)
+    nheads = 8
+    nheads_kv = 2 if mha_type == "gqa" else 1
+
+    torch.random.manual_seed(0)
+    q_unpad = torch.cat(
+        [torch.randn(seqlen_q, nheads, d, device=device, dtype=dtype) for seqlen_q in q_seqlens],
+        dim=0,
+    )
+    cu_seqlens_q = torch.tensor(
+        [0, *torch.tensor(q_seqlens, device=device, dtype=torch.int32).cumsum(0).tolist()],
+        device=device,
+        dtype=torch.int32,
+    )
+    k = torch.randn(batch_size, seqlen_k, nheads_kv, d, device=device, dtype=dtype)
+    v = torch.randn(batch_size, seqlen_k, nheads_kv, d, device=device, dtype=dtype)
+
+    out_ref, lse_ref = flash_attn_varlen_func(
+        q_unpad,
+        k,
+        v,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=seqlen_k,
+        causal=causal,
+        pack_gqa=False,
+        num_splits=1,
+    )
+    out, lse = flash_attn_varlen_func(
+        q_unpad,
+        k,
+        v,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=seqlen_k,
+        causal=causal,
+        pack_gqa=True,
+        num_splits=1,
+    )
+
+    if is_fake_mode():
+        return
+
+    torch.testing.assert_close(out, out_ref, rtol=0, atol=0, equal_nan=True)
+    if lse is not None and lse_ref is not None:
+        torch.testing.assert_close(lse, lse_ref, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("mha_type", ["gqa", "mqa"])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("pack_gqa", [False, True])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_hd256_seqused_q(causal, mha_type, pack_gqa, dtype):
+    if not IS_SM100:
+        pytest.skip("dedicated head_dim=256 is only supported on SM100")
+    device = "cuda"
+    d = 256
+    seqlen_q = 64
+    seqlen_k = 257
+    batch_size = 3
+    seqused_q = torch.tensor([1, 17, 64], dtype=torch.int32, device=device)
+    nheads = 8
+    nheads_kv = 2 if mha_type == "gqa" else 1
+
+    torch.random.manual_seed(0)
+    q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(batch_size, seqlen_k, nheads_kv, d, device=device, dtype=dtype)
+    v = torch.randn(batch_size, seqlen_k, nheads_kv, d, device=device, dtype=dtype)
+
+    q_unpad = torch.cat([q[b, : int(seqused_q[b].item())] for b in range(batch_size)], dim=0)
+    cu_seqlens_q = torch.zeros(batch_size + 1, dtype=torch.int32, device=device)
+    cu_seqlens_q[1:] = seqused_q.cumsum(0)
+
+    out_ref, _ = flash_attn_varlen_func(
+        q_unpad,
+        k,
+        v,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=seqlen_q,
+        max_seqlen_k=seqlen_k,
+        causal=causal,
+        pack_gqa=pack_gqa,
+        num_splits=1,
+    )
+    out = flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        seqused_q=seqused_q,
+        max_seqlen_q=seqlen_q,
+        max_seqlen_k=seqlen_k,
+        causal=causal,
+        pack_gqa=pack_gqa,
+        num_splits=1,
+    )[0]
+
+    if is_fake_mode():
+        return
+
+    out_ref_padded = torch.zeros_like(out)
+    start = 0
+    for b in range(batch_size):
+        q_len = int(seqused_q[b].item())
+        out_ref_padded[b, :q_len] = out_ref[start : start + q_len]
+        start += q_len
+    valid_mask = rearrange(torch.arange(seqlen_q, device=device)[None, :] < seqused_q[:, None], "b s -> b s 1 1")
+    torch.testing.assert_close(
+        out.masked_fill(~valid_mask, 0.0),
+        out_ref_padded,
+        rtol=0,
+        atol=0,
+        equal_nan=True,
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("mha_type", ["gqa", "mqa"])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("pack_gqa", [False, True])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_hd256_splitkv_varlen_q(causal, mha_type, pack_gqa, dtype):
+    if not IS_SM100:
+        pytest.skip("dedicated head_dim=256 split-kv is only supported on SM100")
+    device = "cuda"
+    d = 256
+    seqlen_k = 257
+    q_seqlens = [1, 17, 64]
+    max_seqlen_q = max(q_seqlens)
+    batch_size = len(q_seqlens)
+    nheads = 8
+    nheads_kv = 2 if mha_type == "gqa" else 1
+    num_splits = 4
+
+    torch.random.manual_seed(0)
+    q_unpad = torch.cat(
+        [torch.randn(seqlen_q, nheads, d, device=device, dtype=dtype) for seqlen_q in q_seqlens],
+        dim=0,
+    )
+    cu_seqlens_q = torch.tensor(
+        [0, *torch.tensor(q_seqlens, device=device, dtype=torch.int32).cumsum(0).tolist()],
+        device=device,
+        dtype=torch.int32,
+    )
+    k = torch.randn(batch_size, seqlen_k, nheads_kv, d, device=device, dtype=dtype)
+    v = torch.randn(batch_size, seqlen_k, nheads_kv, d, device=device, dtype=dtype)
+
+    out_ref, lse_ref = flash_attn_varlen_func(
+        q_unpad,
+        k,
+        v,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=seqlen_k,
+        causal=causal,
+        pack_gqa=pack_gqa,
+        num_splits=1,
+    )
+    out, lse = flash_attn_varlen_func(
+        q_unpad,
+        k,
+        v,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=seqlen_k,
+        causal=causal,
+        pack_gqa=pack_gqa,
+        num_splits=num_splits,
+    )
+
+    if is_fake_mode():
+        return
+
+    torch.testing.assert_close(out, out_ref, rtol=0, atol=5e-3, equal_nan=True)
+    if lse is not None and lse_ref is not None:
+        torch.testing.assert_close(lse, lse_ref, rtol=0, atol=5e-3, equal_nan=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("mha_type", ["gqa", "mqa"])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("pack_gqa", [False, True])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_paged_hd256_splitkv_varlen_q(causal, mha_type, pack_gqa, dtype):
+    if not IS_SM100:
+        pytest.skip("dedicated head_dim=256 split-kv is only supported on SM100")
+    device = "cuda"
+    d = 256
+    seqlen_k = 257
+    q_seqlens = [1, 17, 64]
+    max_seqlen_q = max(q_seqlens)
+    batch_size = len(q_seqlens)
+    page_size = 128
+    nheads = 8
+    nheads_kv = 2 if mha_type == "gqa" else 1
+    num_splits = 4
+
+    torch.random.manual_seed(0)
+    q_unpad = torch.cat(
+        [torch.randn(seqlen_q, nheads, d, device=device, dtype=dtype) for seqlen_q in q_seqlens],
+        dim=0,
+    )
+    cu_seqlens_q = torch.tensor(
+        [0, *torch.tensor(q_seqlens, device=device, dtype=torch.int32).cumsum(0).tolist()],
+        device=device,
+        dtype=torch.int32,
+    )
+    k = torch.randn(batch_size, seqlen_k, nheads_kv, d, device=device, dtype=dtype)
+    v = torch.randn(batch_size, seqlen_k, nheads_kv, d, device=device, dtype=dtype)
+
+    out_ref, lse_ref = flash_attn_varlen_func(
+        q_unpad,
+        k,
+        v,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=seqlen_k,
+        causal=causal,
+        pack_gqa=pack_gqa,
+        num_splits=1,
+    )
+
+    num_pages_per_seq = (seqlen_k + page_size - 1) // page_size
+    num_blocks = batch_size * num_pages_per_seq * 3
+    page_table = rearrange(
+        torch.randperm(num_blocks, dtype=torch.int32, device=device)[: batch_size * num_pages_per_seq],
+        "(b p) -> b p",
+        b=batch_size,
+    )
+    k_cache_paged = torch.zeros(num_blocks, page_size, nheads_kv, d, device=device, dtype=dtype)
+    v_cache_paged = torch.zeros_like(k_cache_paged)
+    for batch_idx in range(batch_size):
+        for page in range(num_pages_per_seq):
+            page_idx = page_table[batch_idx, page]
+            start = page * page_size
+            end = min(start + page_size, seqlen_k)
+            if start < end:
+                k_cache_paged[page_idx, : end - start] = k[batch_idx, start:end]
+                v_cache_paged[page_idx, : end - start] = v[batch_idx, start:end]
+    cache_seqlens = torch.full((batch_size,), seqlen_k, dtype=torch.int32, device=device)
+
+    out, lse = flash_attn_varlen_func(
+        q_unpad,
+        k_cache_paged,
+        v_cache_paged,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=max_seqlen_q,
+        seqused_k=cache_seqlens,
+        page_table=page_table,
+        causal=causal,
+        pack_gqa=pack_gqa,
+        num_splits=num_splits,
+    )
+
+    if is_fake_mode():
+        return
+
+    torch.testing.assert_close(out, out_ref, rtol=0, atol=5e-3, equal_nan=True)
+    if lse is not None and lse_ref is not None:
+        torch.testing.assert_close(lse, lse_ref, rtol=0, atol=5e-3, equal_nan=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("causal", [False, True])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_hd256_splitkv_varlen_qk(causal, dtype):
+    if not IS_SM100:
+        pytest.skip("dedicated head_dim=256 split-kv is only supported on SM100")
+    device = "cuda"
+    d = 256
+    q_seqlens = [1, 17, 64]
+    k_seqlens = [33, 129, 257]
+    max_seqlen_q = max(q_seqlens)
+    max_seqlen_k = max(k_seqlens)
+    nheads = 8
+    num_splits = 4
+
+    torch.random.manual_seed(0)
+    q_unpad = torch.cat(
+        [torch.randn(seqlen_q, nheads, d, device=device, dtype=dtype) for seqlen_q in q_seqlens],
+        dim=0,
+    )
+    cu_seqlens_q = torch.tensor(
+        [0, *torch.tensor(q_seqlens, device=device, dtype=torch.int32).cumsum(0).tolist()],
+        device=device,
+        dtype=torch.int32,
+    )
+    k_unpad = torch.cat(
+        [torch.randn(seqlen_k, nheads, d, device=device, dtype=dtype) for seqlen_k in k_seqlens],
+        dim=0,
+    )
+    v_unpad = torch.cat(
+        [torch.randn(seqlen_k, nheads, d, device=device, dtype=dtype) for seqlen_k in k_seqlens],
+        dim=0,
+    )
+    cu_seqlens_k = torch.tensor(
+        [0, *torch.tensor(k_seqlens, device=device, dtype=torch.int32).cumsum(0).tolist()],
+        device=device,
+        dtype=torch.int32,
+    )
+
+    out_ref, lse_ref = flash_attn_varlen_func(
+        q_unpad,
+        k_unpad,
+        v_unpad,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        causal=causal,
+        num_splits=1,
+    )
+    out, lse = flash_attn_varlen_func(
+        q_unpad,
+        k_unpad,
+        v_unpad,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        causal=causal,
+        num_splits=num_splits,
+    )
+
+    if is_fake_mode():
+        return
+
+    torch.testing.assert_close(out, out_ref, rtol=0, atol=5e-3, equal_nan=True)
+    if lse is not None and lse_ref is not None:
+        torch.testing.assert_close(lse, lse_ref, rtol=0, atol=5e-3, equal_nan=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("mha_type", ["gqa", "mqa"])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("seqlen_q", [1, 64])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_paged_hd256_pack_gqa(seqlen_q, causal, mha_type, dtype):
+    if not IS_SM100:
+        pytest.skip("dedicated head_dim=256 pack_gqa is only supported on SM100")
+    device = "cuda"
+    d = 256
+    seqlen_k = 257
+    batch_size = 2
+    page_size = 128
+    nheads = 8
+    nheads_kv = 2 if mha_type == "gqa" else 1
+
+    torch.random.manual_seed(0)
+    q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(batch_size, seqlen_k, nheads_kv, d, device=device, dtype=dtype)
+    v = torch.randn(batch_size, seqlen_k, nheads_kv, d, device=device, dtype=dtype)
+
+    out_ref, lse_ref = flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        causal=causal,
+        pack_gqa=False,
+        num_splits=1,
+    )
+
+    num_pages_per_seq = (seqlen_k + page_size - 1) // page_size
+    num_blocks = batch_size * num_pages_per_seq * 3
+    page_table = rearrange(
+        torch.randperm(num_blocks, dtype=torch.int32, device=device)[: batch_size * num_pages_per_seq],
+        "(b p) -> b p",
+        b=batch_size,
+    )
+    k_cache_paged = torch.zeros(num_blocks, page_size, nheads_kv, d, device=device, dtype=dtype)
+    v_cache_paged = torch.zeros_like(k_cache_paged)
+    for batch_idx in range(batch_size):
+        for page in range(num_pages_per_seq):
+            page_idx = page_table[batch_idx, page]
+            start = page * page_size
+            end = min(start + page_size, seqlen_k)
+            if start < end:
+                k_cache_paged[page_idx, : end - start] = k[batch_idx, start:end]
+                v_cache_paged[page_idx, : end - start] = v[batch_idx, start:end]
+    cache_seqlens = torch.full((batch_size,), seqlen_k, dtype=torch.int32, device=device)
+
+    out, lse = flash_attn_varlen_func(
+        q,
+        k_cache_paged,
+        v_cache_paged,
+        seqused_k=cache_seqlens,
+        page_table=page_table,
+        causal=causal,
+        pack_gqa=True,
+        num_splits=1,
+    )
+
+    if is_fake_mode():
+        return
+
+    torch.testing.assert_close(out, out_ref, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("mha_type", ["gqa", "mqa"])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("pack_gqa", [False, True])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_paged_hd256_seqused_q(causal, mha_type, pack_gqa, dtype):
+    if not IS_SM100:
+        pytest.skip("dedicated head_dim=256 is only supported on SM100")
+    device = "cuda"
+    d = 256
+    seqlen_q = 64
+    seqlen_k = 257
+    batch_size = 3
+    page_size = 128
+    seqused_q = torch.tensor([1, 17, 64], dtype=torch.int32, device=device)
+    nheads = 8
+    nheads_kv = 2 if mha_type == "gqa" else 1
+
+    torch.random.manual_seed(0)
+    q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(batch_size, seqlen_k, nheads_kv, d, device=device, dtype=dtype)
+    v = torch.randn(batch_size, seqlen_k, nheads_kv, d, device=device, dtype=dtype)
+
+    q_unpad = torch.cat([q[b, : int(seqused_q[b].item())] for b in range(batch_size)], dim=0)
+    cu_seqlens_q = torch.zeros(batch_size + 1, dtype=torch.int32, device=device)
+    cu_seqlens_q[1:] = seqused_q.cumsum(0)
+
+    out_ref, _ = flash_attn_varlen_func(
+        q_unpad,
+        k,
+        v,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=seqlen_q,
+        max_seqlen_k=seqlen_k,
+        causal=causal,
+        pack_gqa=pack_gqa,
+        num_splits=1,
+    )
+
+    num_pages_per_seq = (seqlen_k + page_size - 1) // page_size
+    num_blocks = batch_size * num_pages_per_seq * 3
+    page_table = rearrange(
+        torch.randperm(num_blocks, dtype=torch.int32, device=device)[: batch_size * num_pages_per_seq],
+        "(b p) -> b p",
+        b=batch_size,
+    )
+    k_cache_paged = torch.zeros(num_blocks, page_size, nheads_kv, d, device=device, dtype=dtype)
+    v_cache_paged = torch.zeros_like(k_cache_paged)
+    for batch_idx in range(batch_size):
+        for page in range(num_pages_per_seq):
+            page_idx = page_table[batch_idx, page]
+            start = page * page_size
+            end = min(start + page_size, seqlen_k)
+            if start < end:
+                k_cache_paged[page_idx, : end - start] = k[batch_idx, start:end]
+                v_cache_paged[page_idx, : end - start] = v[batch_idx, start:end]
+    cache_seqlens = torch.full((batch_size,), seqlen_k, dtype=torch.int32, device=device)
+
+    out = flash_attn_varlen_func(
+        q,
+        k_cache_paged,
+        v_cache_paged,
+        seqused_q=seqused_q,
+        max_seqlen_q=seqlen_q,
+        seqused_k=cache_seqlens,
+        page_table=page_table,
+        causal=causal,
+        pack_gqa=pack_gqa,
+        num_splits=1,
+    )[0]
+
+    if is_fake_mode():
+        return
+
+    out_ref_padded = torch.zeros_like(out)
+    start = 0
+    for b in range(batch_size):
+        q_len = int(seqused_q[b].item())
+        out_ref_padded[b, :q_len] = out_ref[start : start + q_len]
+        start += q_len
+    valid_mask = rearrange(torch.arange(seqlen_q, device=device)[None, :] < seqused_q[:, None], "b s -> b s 1 1")
+    torch.testing.assert_close(
+        out.masked_fill(~valid_mask, 0.0),
+        out_ref_padded,
+        rtol=0,
+        atol=0,
+        equal_nan=True,
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@pytest.mark.parametrize("mha_type", ["gqa", "mqa"])
+@pytest.mark.parametrize("causal", [False, True])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_paged_hd256_pack_gqa_varlen_q(causal, mha_type, dtype):
+    if not IS_SM100:
+        pytest.skip("dedicated head_dim=256 pack_gqa is only supported on SM100")
+    device = "cuda"
+    d = 256
+    seqlen_k = 257
+    q_seqlens = [1, 17, 64]
+    max_seqlen_q = max(q_seqlens)
+    batch_size = len(q_seqlens)
+    page_size = 128
+    nheads = 8
+    nheads_kv = 2 if mha_type == "gqa" else 1
+
+    torch.random.manual_seed(0)
+    q_unpad = torch.cat(
+        [torch.randn(seqlen_q, nheads, d, device=device, dtype=dtype) for seqlen_q in q_seqlens],
+        dim=0,
+    )
+    cu_seqlens_q = torch.tensor(
+        [0, *torch.tensor(q_seqlens, device=device, dtype=torch.int32).cumsum(0).tolist()],
+        device=device,
+        dtype=torch.int32,
+    )
+    k = torch.randn(batch_size, seqlen_k, nheads_kv, d, device=device, dtype=dtype)
+    v = torch.randn(batch_size, seqlen_k, nheads_kv, d, device=device, dtype=dtype)
+
+    out_ref, lse_ref = flash_attn_varlen_func(
+        q_unpad,
+        k,
+        v,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=seqlen_k,
+        causal=causal,
+        pack_gqa=False,
+        num_splits=1,
+    )
+
+    num_pages_per_seq = (seqlen_k + page_size - 1) // page_size
+    num_blocks = batch_size * num_pages_per_seq * 3
+    page_table = rearrange(
+        torch.randperm(num_blocks, dtype=torch.int32, device=device)[: batch_size * num_pages_per_seq],
+        "(b p) -> b p",
+        b=batch_size,
+    )
+    k_cache_paged = torch.zeros(num_blocks, page_size, nheads_kv, d, device=device, dtype=dtype)
+    v_cache_paged = torch.zeros_like(k_cache_paged)
+    for batch_idx in range(batch_size):
+        for page in range(num_pages_per_seq):
+            page_idx = page_table[batch_idx, page]
+            start = page * page_size
+            end = min(start + page_size, seqlen_k)
+            if start < end:
+                k_cache_paged[page_idx, : end - start] = k[batch_idx, start:end]
+                v_cache_paged[page_idx, : end - start] = v[batch_idx, start:end]
+    cache_seqlens = torch.full((batch_size,), seqlen_k, dtype=torch.int32, device=device)
+
+    out, lse = flash_attn_varlen_func(
+        q_unpad,
+        k_cache_paged,
+        v_cache_paged,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=max_seqlen_q,
+        seqused_k=cache_seqlens,
+        page_table=page_table,
+        causal=causal,
+        pack_gqa=True,
+        num_splits=1,
+    )
+
+    if is_fake_mode():
+        return
+
+    torch.testing.assert_close(out, out_ref, rtol=0, atol=0, equal_nan=True)
+    if lse is not None and lse_ref is not None:
+        torch.testing.assert_close(lse, lse_ref, rtol=0, atol=0, equal_nan=True)
+    torch.testing.assert_close(lse, lse_ref, rtol=0, atol=0, equal_nan=True)
 
 
 @pytest.mark.parametrize("head_dim", [4, 148, 288])
@@ -2473,8 +3555,6 @@ def test_flash_attn_mla_absorbed_varlen(
                 # print(f"out vs out2 max diff: {(out_cmp - out2).abs().max().item()}, {iter=}")
                 # print(f"out vs out2 mean diff: {(out_cmp - out2).abs().mean().item()}, {iter=}")
                 assert torch.equal(out_cmp, out2), f"non-deterministic with max diff = {(out_cmp - out2).abs().max().item()} on {iter=}"
-
-
 # ---------------------------------------------------------------------------
 # Regression test: seqlen_k=0 must not crash (CUDA graph padding scenario)
 # ---------------------------------------------------------------------------

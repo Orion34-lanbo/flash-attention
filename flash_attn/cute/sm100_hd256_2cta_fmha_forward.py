@@ -12,10 +12,19 @@ import cutlass.utils as utils
 import cutlass.pipeline as pipeline
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass.cute.typing import Int32, Int64, Float32
+from quack import copy_utils
+import flash_attn.cute.pipeline as pipeline_custom
 
 from cutlass.utils import ClcDynamicPersistentTileScheduler
+from flash_attn.cute.block_info import BlockInfo
+from flash_attn.cute.pack_gqa import PackGQA
+from flash_attn.cute.seqlen_info import SeqlenInfoQK
 from flash_attn.cute.tile_scheduler import (
     ClcState,
+    Hd256TwoCtaVarlenScheduler,
+    SchedulingMode,
+    TileSchedulerArguments,
+    SingleTileVarlenScheduler,
     compute_sm100_fmha_grid as compute_grid,
     compute_sm100_fmha_grid_clc as compute_grid_clc,
     make_sm100_thread_cooperative_group as make_thread_cooperative_group,
@@ -61,9 +70,9 @@ class BlackwellFusedMultiHeadAttentionForward:
         assert score_mod is None, "SM100 forward with head_dim=256 does not support score_mod"
         assert mask_mod is None, "SM100 forward with head_dim=256 does not support mask_mod"
         assert not has_aux_tensors, "SM100 forward with head_dim=256 does not support aux tensors"
-        assert not paged_kv_non_tma, "SM100 forward with head_dim=256 does not support paged KV"
-        assert not pack_gqa, "SM100 forward with head_dim=256 does not support pack_gqa"
-        assert not is_split_kv, "SM100 forward with head_dim=256 does not support SplitKV"
+        assert not paged_kv_non_tma, (
+            "SM100 forward with head_dim=256 only supports TMA paged KV with page_size == 128"
+        )
         assert q_subtile_factor is None, (
             "SM100 forward with head_dim=256 does not support q_subtile_factor"
         )
@@ -79,6 +88,8 @@ class BlackwellFusedMultiHeadAttentionForward:
         self.qk_acc_dtype = qk_acc_dtype
         self.pv_acc_dtype = pv_acc_dtype
         self.mma_tiler = mma_tiler
+        self.m_block_size = m_block_size
+        self.n_block_size = n_block_size
         assert mma_tiler[0] == 128 and mma_tiler[1] == 128, "Only 128x128 tile impl is supported"
         assert mma_tiler[2] == 256, "Only 256 is supported for 128x128 tile impl"
         self.cta_tiler = (
@@ -105,6 +116,13 @@ class BlackwellFusedMultiHeadAttentionForward:
         self.is_persistent = False
         self.is_causal = is_causal
         self.is_local = is_local
+        self.is_split_kv = is_split_kv
+        self.pack_gqa = pack_gqa
+        self.use_tma_Q = not (
+            pack_gqa and self.qk_mma_tiler[0] % qhead_per_kvhead != 0
+        )
+        self.qhead_per_kvhead = qhead_per_kvhead
+        self.is_varlen_q = is_varlen_q
         self.use_semantic_trip_range = is_causal or is_local
         self.use_clc_scheduler = False
 
@@ -142,6 +160,11 @@ class BlackwellFusedMultiHeadAttentionForward:
 
         self.buffer_align_bytes = 1024
 
+        if self.pack_gqa:
+            assert self.qk_mma_tiler[0] % self.qhead_per_kvhead == 0, (
+                "SM100 dedicated hd256 pack_gqa requires qk tile_m to be divisible by qhead_per_kvhead"
+            )
+
     def _setup_attributes(self):
         self.q_stage = self.iterations_qk
         self.kv_stage = 4
@@ -150,6 +173,206 @@ class BlackwellFusedMultiHeadAttentionForward:
         if cutlass.const_expr(self.use_clc_scheduler):
             self.num_clc_stage = 1
             self.num_clc_response_bytes = 16
+
+    @cute.jit
+    def get_seqlen_k(
+        self,
+        batch_coord: Int32,
+        mK_kdl: cute.Tensor,
+        mPageTable: Optional[cute.Tensor] = None,
+        mCuSeqlensK: Optional[cute.Tensor] = None,
+        mSeqUsedK: Optional[cute.Tensor] = None,
+    ):
+        if cutlass.const_expr(mSeqUsedK is not None):
+            return mSeqUsedK[batch_coord]
+        if cutlass.const_expr(mCuSeqlensK is not None):
+            cuseqlen_k = mCuSeqlensK[batch_coord]
+            return mCuSeqlensK[batch_coord + 1] - cuseqlen_k
+        if cutlass.const_expr(mPageTable is not None):
+            return mK_kdl.shape[0] * mPageTable.shape[1]
+        return mK_kdl.shape[0]
+
+    @cute.jit
+    def get_static_seqlen_q(self, mQ_qdl: cute.Tensor):
+        if cutlass.const_expr(self.pack_gqa):
+            return mQ_qdl.shape[0][1]
+        return mQ_qdl.shape[0]
+
+    @cute.jit
+    def get_packed_seqlen_q(self, seqlen_q: Int32):
+        if cutlass.const_expr(self.pack_gqa):
+            return seqlen_q * self.qhead_per_kvhead
+        return seqlen_q
+
+    @cute.jit
+    def get_q_offset(self, cuseqlen_q: Int32):
+        if cutlass.const_expr(self.pack_gqa):
+            return ((Int32(0), cuseqlen_q), Int32(0), Int32(0), Int32(0))
+        return (cuseqlen_q, Int32(0), ((Int32(0), Int32(0)), Int32(0)))
+
+    @cute.jit
+    def get_o_offset(self, cuseqlen_q: Int32):
+        if cutlass.const_expr(self.pack_gqa):
+            return ((Int32(0), cuseqlen_q), Int32(0), (Int32(0), Int32(0)))
+        return (cuseqlen_q, Int32(0), ((Int32(0), Int32(0)), Int32(0)))
+
+    @cute.jit
+    def get_k_offset(self, cuseqlen_k: Int32):
+        if cutlass.const_expr(self.pack_gqa):
+            return (cuseqlen_k, Int32(0), (Int32(0), Int32(0)))
+        return (cuseqlen_k, Int32(0), ((Int32(0), Int32(0)), Int32(0)))
+
+    @cute.jit
+    def get_v_offset(self, cuseqlen_k: Int32):
+        if cutlass.const_expr(self.pack_gqa):
+            return (Int32(0), cuseqlen_k, (Int32(0), Int32(0)))
+        return (Int32(0), cuseqlen_k, ((Int32(0), Int32(0)), Int32(0)))
+
+    @cute.jit
+    def get_batch_coord_and_split_idx(
+        self,
+        batch_split_coord: Int32,
+        batch_size: Int32,
+    ):
+        if cutlass.const_expr(self.is_split_kv):
+            split_idx = batch_split_coord // batch_size
+            batch_coord = batch_split_coord - split_idx * batch_size
+            return batch_coord, split_idx
+        return batch_split_coord, Int32(0)
+
+    @cute.jit
+    def is_varlen_split_q(
+        self,
+        mCuSeqlensQ: Optional[cute.Tensor] = None,
+    ):
+        return cutlass.const_expr(self.is_split_kv and mCuSeqlensQ is not None)
+
+    @cute.jit
+    def get_output_hb_coord(
+        self,
+        current_block_coord,
+        split_idx: Int32,
+        mCuSeqlensQ: Optional[cute.Tensor] = None,
+    ):
+        if cutlass.const_expr(self.is_varlen_split_q(mCuSeqlensQ)):
+            return (current_block_coord[2][0], split_idx)
+        if cutlass.const_expr(mCuSeqlensQ is not None):
+            return (current_block_coord[2][0], Int32(0))
+        return current_block_coord[2]
+
+    @cute.jit
+    def get_work_coords(
+        self,
+        work_tile,
+        mma_tile_coord_v: Int32,
+        batch_size: Int32,
+        num_mma_tiles: Int32,
+        mCuSeqlensQ: Optional[cute.Tensor] = None,
+    ):
+        if cutlass.const_expr(self.is_varlen_split_q(mCuSeqlensQ)):
+            m_block = work_tile.tile_idx[0]
+            head_idx = work_tile.tile_idx[1]
+            batch_coord = work_tile.tile_idx[2]
+            split_idx = work_tile.tile_idx[3]
+            batch_split_coord = split_idx * batch_size + batch_coord
+            curr_block_coord = (
+                m_block * num_mma_tiles + mma_tile_coord_v,
+                Int32(0),
+                (head_idx, batch_split_coord),
+            )
+            mma_block_coord = (m_block, Int32(0), (head_idx, batch_split_coord))
+            return curr_block_coord, mma_block_coord, batch_coord, split_idx
+        curr_block_coord = work_tile.tile_idx
+        mma_block_coord = (
+            curr_block_coord[0] // num_mma_tiles,
+            curr_block_coord[1],
+            curr_block_coord[2],
+        )
+        batch_split_coord = curr_block_coord[2][1]
+        batch_coord, split_idx = self.get_batch_coord_and_split_idx(batch_split_coord, batch_size)
+        return curr_block_coord, mma_block_coord, batch_coord, split_idx
+
+    @cute.jit
+    def get_trip_start_count(
+        self,
+        m_block: Int32,
+        seqlen_q: Int32,
+        seqlen_k: Int32,
+        split_idx: Int32,
+        num_splits: Int32,
+        window_size_left: Optional[Int32],
+        window_size_right: Optional[Int32],
+    ):
+        block_info = BlockInfo(
+            tile_m=self.qk_mma_tiler[0],
+            tile_n=self.qk_mma_tiler[1],
+            is_causal=self.is_causal,
+            is_local=self.is_local,
+            is_split_kv=self.is_split_kv,
+            window_size_left=window_size_left,
+            window_size_right=window_size_right,
+            qhead_per_kvhead_packgqa=self.qhead_per_kvhead if cutlass.const_expr(self.pack_gqa) else 1,
+        )
+        seqlen_info = SeqlenInfoQK(
+            offset_q=Int32(0),
+            offset_k=Int32(0),
+            padded_offset_q=Int32(0),
+            padded_offset_k=Int32(0),
+            seqlen_q=seqlen_q,
+            seqlen_k=seqlen_k,
+            has_cu_seqlens_q=False,
+            has_cu_seqlens_k=False,
+            has_seqused_q=False,
+            has_seqused_k=False,
+        )
+        n_block_min, n_block_max = block_info.get_n_block_min_max(
+            seqlen_info, m_block, split_idx, num_splits
+        )
+        return n_block_min, n_block_max - n_block_min
+
+    @cute.jit
+    def get_trip_mask_bounds(
+        self,
+        m_block: Int32,
+        seqlen_q: Int32,
+        seqlen_k: Int32,
+        split_idx: Int32,
+        num_splits: Int32,
+        window_size_left: Optional[Int32],
+        window_size_right: Optional[Int32],
+    ):
+        block_info = BlockInfo(
+            tile_m=self.qk_mma_tiler[0],
+            tile_n=self.qk_mma_tiler[1],
+            is_causal=self.is_causal,
+            is_local=self.is_local,
+            is_split_kv=self.is_split_kv,
+            window_size_left=window_size_left,
+            window_size_right=window_size_right,
+            qhead_per_kvhead_packgqa=self.qhead_per_kvhead if cutlass.const_expr(self.pack_gqa) else 1,
+        )
+        seqlen_info = SeqlenInfoQK(
+            offset_q=Int32(0),
+            offset_k=Int32(0),
+            padded_offset_q=Int32(0),
+            padded_offset_k=Int32(0),
+            seqlen_q=seqlen_q,
+            seqlen_k=seqlen_k,
+            has_cu_seqlens_q=False,
+            has_cu_seqlens_k=False,
+            has_seqused_q=False,
+            has_seqused_k=False,
+        )
+        n_block_min, _ = block_info.get_n_block_min_max(
+            seqlen_info, m_block, split_idx, num_splits
+        )
+        n_block_min_causal_local_mask = block_info.get_n_block_min_causal_local_mask(
+            seqlen_info, m_block, n_block_min
+        )
+        n_block_min_before_local_mask = block_info.get_n_block_min_before_local_mask(
+            seqlen_info, m_block, n_block_min
+        )
+        return n_block_min_causal_local_mask, n_block_min_before_local_mask
 
     @cute.jit
     def __call__(
@@ -175,10 +398,6 @@ class BlackwellFusedMultiHeadAttentionForward:
     ):
         # Keep parity with FlashAttentionForwardSm100.__call__ interface.
         # (TODO@wangsiyu) Implement these features.
-        assert mSeqUsedQ is None and mSeqUsedK is None, (
-            "SM100 forward with head_dim=256 does not support seqused_q/seqused_k"
-        )
-        assert mPageTable is None, "SM100 forward with head_dim=256 does not support paged KV"
         assert learnable_sink is None, (
             "SM100 forward with head_dim=256 does not support learnable_sink"
         )
@@ -200,6 +419,8 @@ class BlackwellFusedMultiHeadAttentionForward:
         lse_tensor = mLSE
         cum_seqlen_q = mCuSeqlensQ
         cum_seqlen_k = mCuSeqlensK
+        paged_kv = cutlass.const_expr(mPageTable is not None)
+        num_splits = mO.shape[0] if cutlass.const_expr(self.is_split_kv) else Int32(1)
 
         q_rank = len(mQ.shape)
         k_rank = len(mK.shape)
@@ -252,10 +473,17 @@ class BlackwellFusedMultiHeadAttentionForward:
                 )
         if cutlass.const_expr(cum_seqlen_q is not None):
             b = mCuSeqlensQ.shape[0] - 1
+        elif cutlass.const_expr(mSeqUsedQ is not None):
+            b = mSeqUsedQ.shape[0]
         elif cutlass.const_expr(cum_seqlen_k is not None):
             b = mCuSeqlensK.shape[0] - 1
+        elif cutlass.const_expr(mSeqUsedK is not None):
+            b = mSeqUsedK.shape[0]
+        elif cutlass.const_expr(paged_kv):
+            b = mPageTable.shape[0]
         else:
             b = mQ.shape[0]
+        b_kv = k_tensor.shape[0] if cutlass.const_expr(paged_kv) else b
 
         scale_softmax = softmax_scale
         scale_softmax_log2 = softmax_scale * math.log2(math.exp(1.0))
@@ -283,40 +511,117 @@ class BlackwellFusedMultiHeadAttentionForward:
         stride_b_kv = h_k64 * s_k64 * d64 if cum_seqlen_k is None else 0
         b_lse = b64 if cum_seqlen_q is None else 1
         stride_b_lse = h_r64 * h_k64 * s_lse64 if cum_seqlen_q is None else 0
+        b_o = b64 * Int64(num_splits) if cutlass.const_expr(self.is_split_kv) else b64
 
-        # (s, d, ((h_r, h_k), b))
-        q_layout = cute.make_layout(
-            (s_q_total, d, ((h_r, h_k), b)),
-            stride=(d64 * h_r64 * h_k64, 1, ((d64, d64 * h_r64), stride_b_qo)),
-        )
-        q = cute.make_tensor(q_tensor.iterator, q_layout)
-        # (s, d, ((h_r, h_k), b)), 0-stride for h_r to broadcast
-        k_layout = cute.make_layout(
-            (s_k_total, d, ((h_r, h_k), b)),
-            stride=(d64 * h_k64, 1, ((0, d64), stride_b_kv)),
-        )
-        k = cute.make_tensor(k_tensor.iterator, k_layout)
-        # (d, s, ((h_r, h_k), b)), 0-stride for h_r to broadcast
-        v_layout = cute.make_layout(
-            (d, s_k_total, ((h_r, h_k), b)),
-            stride=(1, d64 * h_k64, ((0, d64), stride_b_kv)),
-        )
-        v = cute.make_tensor(v_tensor.iterator, v_layout)
-        # (s, d, ((h_r, h_k), b))
-        o_layout = cute.make_layout(
-            (s_q_total, d, ((h_r, h_k), b)),
-            stride=(d64 * h_r64 * h_k64, 1, ((d64, d64 * h_r64), stride_b_qo)),
-        )
-        o = cute.make_tensor(o_tensor.iterator, o_layout)
-        if cutlass.const_expr(lse_tensor is not None):
-            # (s, ((h_r, h_k), b))
-            lse_layout = cute.make_layout(
-                (s_lse64, ((h_r, h_k), b_lse)),
-                stride=(1, ((s_lse64, h_r64 * s_lse64), stride_b_lse)),
+        if cutlass.const_expr(not self.pack_gqa):
+            # (s, d, ((h_r, h_k), b))
+            q_layout = cute.make_layout(
+                (s_q_total, d, ((h_r, h_k), b)),
+                stride=(d64 * h_r64 * h_k64, 1, ((d64, d64 * h_r64), stride_b_qo)),
             )
-            lse = cute.make_tensor(lse_tensor.iterator, lse_layout)
+            q = cute.make_tensor(q_tensor.iterator, q_layout)
+            # (s, d, ((h_r, h_k), b)), 0-stride for h_r to broadcast
+            k_layout = cute.make_layout(
+                (s_k_total, d, ((h_r, h_k), b_kv)),
+                stride=(d64 * h_k64, 1, ((0, d64), stride_b_kv)),
+            )
+            k = cute.make_tensor(k_tensor.iterator, k_layout)
+            # (d, s, ((h_r, h_k), b)), 0-stride for h_r to broadcast
+            v_layout = cute.make_layout(
+                (d, s_k_total, ((h_r, h_k), b_kv)),
+                stride=(1, d64 * h_k64, ((0, d64), stride_b_kv)),
+            )
+            v = cute.make_tensor(v_tensor.iterator, v_layout)
+            # (s, d, ((h_r, h_k), b))
+            if cutlass.const_expr(self.is_varlen_split_q(cum_seqlen_q)):
+                o_layout = cute.make_layout(
+                    (s_q_total, d, ((h_r, h_k), num_splits)),
+                    stride=(
+                        d64 * h_r64 * h_k64,
+                        1,
+                        ((d64, d64 * h_r64), s_q_total * d64 * h_r64 * h_k64),
+                    ),
+                )
+            else:
+                o_layout = cute.make_layout(
+                    (s_q_total, d, ((h_r, h_k), b_o)),
+                    stride=(d64 * h_r64 * h_k64, 1, ((d64, d64 * h_r64), stride_b_qo)),
+                )
+            o = cute.make_tensor(o_tensor.iterator, o_layout)
+            if cutlass.const_expr(lse_tensor is not None):
+                # (s, ((h_r, h_k), b))
+                if cutlass.const_expr(self.is_varlen_split_q(cum_seqlen_q)):
+                    lse_layout = cute.make_layout(
+                        (s_lse64, ((h_r, h_k), num_splits)),
+                        stride=(1, ((s_lse64, h_r64 * s_lse64), s_lse64 * h_r64 * h_k64)),
+                    )
+                else:
+                    lse_layout = cute.make_layout(
+                        (s_lse64, ((h_r, h_k), b_o if cutlass.const_expr(self.is_split_kv) else b_lse)),
+                        stride=(1, ((s_lse64, h_r64 * s_lse64), stride_b_lse)),
+                    )
+                lse = cute.make_tensor(lse_tensor.iterator, lse_layout)
+            else:
+                lse = None
         else:
-            lse = None
+            qhead_per_kvhead64 = Int64(self.qhead_per_kvhead)
+            packed_q_stride = d64 * qhead_per_kvhead64 * h_k64
+            q_layout = cute.make_layout(
+                ((self.qhead_per_kvhead, s_q_total), d, h_k, b),
+                stride=((d64, packed_q_stride), 1, d64 * qhead_per_kvhead64, stride_b_qo),
+            )
+            q = cute.make_tensor(q_tensor.iterator, q_layout)
+            k_layout = cute.make_layout(
+                (s_k_total, d, (h_k, b_kv)),
+                stride=(d64 * h_k64, 1, (d64, stride_b_kv)),
+            )
+            k = cute.make_tensor(k_tensor.iterator, k_layout)
+            v_layout = cute.make_layout(
+                (d, s_k_total, (h_k, b_kv)),
+                stride=(1, d64 * h_k64, (d64, stride_b_kv)),
+            )
+            v = cute.make_tensor(v_tensor.iterator, v_layout)
+            if cutlass.const_expr(self.is_varlen_split_q(cum_seqlen_q)):
+                o_layout = cute.make_layout(
+                    ((self.qhead_per_kvhead, s_q_total), d, (h_k, num_splits)),
+                    stride=(
+                        (d64, packed_q_stride),
+                        1,
+                        (d64 * qhead_per_kvhead64, s_q_total * packed_q_stride),
+                    ),
+                )
+            else:
+                o_layout = cute.make_layout(
+                    ((self.qhead_per_kvhead, s_q_total), d, (h_k, b_o)),
+                    stride=((d64, packed_q_stride), 1, (d64 * qhead_per_kvhead64, stride_b_qo)),
+                )
+            o = cute.make_tensor(o_tensor.iterator, o_layout)
+            if cutlass.const_expr(lse_tensor is not None):
+                if cutlass.const_expr(self.is_varlen_split_q(cum_seqlen_q)):
+                    lse_layout = cute.make_layout(
+                        (
+                            (self.qhead_per_kvhead, s_lse64),
+                            (h_k, num_splits),
+                        ),
+                        stride=(
+                            (s_lse64, 1),
+                            (
+                                qhead_per_kvhead64 * s_lse64,
+                                qhead_per_kvhead64 * s_lse64 * h_k64,
+                            ),
+                        ),
+                    )
+                else:
+                    lse_layout = cute.make_layout(
+                        (
+                            (self.qhead_per_kvhead, s_lse64),
+                            (h_k, b_o if cutlass.const_expr(self.is_split_kv) else b_lse),
+                        ),
+                        stride=((s_lse64, 1), (qhead_per_kvhead64 * s_lse64, stride_b_lse)),
+                    )
+                lse = cute.make_tensor(lse_tensor.iterator, lse_layout)
+            else:
+                lse = None
 
         # setup static attributes before smem/grid/tma computation
         self.q_dtype = q.element_type
@@ -325,15 +630,44 @@ class BlackwellFusedMultiHeadAttentionForward:
         self.o_dtype = o.element_type
         self.tilePlikeFP32 = self.qk_mma_tiler[1] // Float32.width * self.q_dtype.width
 
-        if cutlass.const_expr(self.use_clc_scheduler):
+        if cutlass.const_expr(self.is_varlen_split_q(cum_seqlen_q)):
+            tile_sched_args = TileSchedulerArguments(
+                cute.ceil_div(s_q_total, self.cta_tiler[0] * self.cluster_shape_mn[0]),
+                h_k if cutlass.const_expr(self.pack_gqa) else h_q,
+                b,
+                num_splits,
+                s_k_total if cutlass.const_expr(mPageTable is None) else mK.shape[0] * mPageTable.shape[1],
+                d,
+                d,
+                total_q=(
+                    s_q_total * self.qhead_per_kvhead
+                    if cutlass.const_expr(self.pack_gqa)
+                    else s_q_total
+                ),
+                tile_shape_mn=self.cta_tiler[:2],
+                mCuSeqlensQ=cum_seqlen_q,
+                mSeqUsedQ=mSeqUsedQ,
+                qhead_per_kvhead_packgqa=self.qhead_per_kvhead if cutlass.const_expr(self.pack_gqa) else 1,
+                element_size=q.element_type.width // 8,
+                is_persistent=False,
+                lpt=self.is_causal or self.is_local,
+                is_split_kv=True,
+                cluster_shape_mn=self.cluster_shape_mn,
+                use_cluster_idx=True,
+            )
+            self.tile_sched_params = Hd256TwoCtaVarlenScheduler.to_underlying_arguments(
+                tile_sched_args, scheduling_mode=SchedulingMode.STATIC
+            )
+            grid = Hd256TwoCtaVarlenScheduler.get_grid_shape(self.tile_sched_params)
+        elif cutlass.const_expr(self.use_clc_scheduler):
             self.tile_sched_params, grid = compute_grid_clc(
-                (s_q, o.shape[1], o.shape[2]) if cum_seqlen_q is not None else o.shape,
+                o.shape,
                 self.cta_tiler,
                 (*self.cluster_shape_mn, 1),
             )
         else:
             self.tile_sched_params, grid = compute_grid(
-                (s_q, o.shape[1], o.shape[2]) if cum_seqlen_q is not None else o.shape,
+                o.shape,
                 self.cta_tiler,
                 self.is_persistent,
             )
@@ -416,14 +750,29 @@ class BlackwellFusedMultiHeadAttentionForward:
         tma_load_op = cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp(cta_group)
 
         q_smem_layout = cute.select(q_smem_layout_staged, mode=[0, 1, 2])
-        tma_atom_q, tma_tensor_q = cute.nvgpu.make_tiled_tma_atom_A(
-            tma_load_op,
-            q,
-            q_smem_layout,
-            self.qk_mma_tiler,
-            qk_tiled_mma,
-            self.cluster_layout_vmnk.shape,
-        )
+        if cutlass.const_expr(self.use_tma_Q):
+            tma_atom_q, tma_tensor_q = cute.nvgpu.make_tiled_tma_atom_A(
+                tma_load_op,
+                q,
+                q_smem_layout,
+                self.qk_mma_tiler,
+                qk_tiled_mma,
+                self.cluster_layout_vmnk.shape,
+            )
+            gmem_tiled_copy_q = None
+        else:
+            tma_atom_q = None
+            tma_tensor_q = q
+            async_copy_elems = 128 // self.q_dtype.width
+            num_load_threads = self.threads_per_warp
+            threads_per_row = math.gcd(self.qk_mma_tiler[2] // async_copy_elems, num_load_threads)
+            gmem_tiled_copy_q = copy_utils.tiled_copy_2d(
+                self.q_dtype,
+                threads_per_row,
+                num_load_threads,
+                async_copy_elems,
+                is_async=True,
+            )
 
         # TMA load for K
         k_smem_layout = cute.select(k_smem_layout_staged, mode=[0, 1, 2])
@@ -448,7 +797,9 @@ class BlackwellFusedMultiHeadAttentionForward:
 
         q_copy_size = cute.size_in_bytes(self.q_dtype, q_smem_layout)
         k_copy_size = cute.size_in_bytes(self.k_dtype, k_smem_layout)
-        self.tma_copy_q_bytes = q_copy_size * cute.size(qk_tiled_mma.thr_id.shape)
+        self.tma_copy_q_bytes = (
+            q_copy_size * cute.size(qk_tiled_mma.thr_id.shape) if cutlass.const_expr(self.use_tma_Q) else 0
+        )
         self.tma_copy_kv_bytes = k_copy_size * cute.size(qk_tiled_mma.thr_id.shape)
 
         @cute.struct
@@ -488,6 +839,7 @@ class BlackwellFusedMultiHeadAttentionForward:
             pv_tiled_mma,
             tma_atom_q,
             tma_tensor_q,
+            gmem_tiled_copy_q,
             tma_atom_k,
             tma_tensor_k,
             tma_atom_v,
@@ -495,6 +847,9 @@ class BlackwellFusedMultiHeadAttentionForward:
             o,
             cum_seqlen_q,
             cum_seqlen_k,
+            mSeqUsedQ,
+            mSeqUsedK,
+            mPageTable,
             lse,
             scale_softmax_log2,
             scale_softmax,
@@ -507,6 +862,8 @@ class BlackwellFusedMultiHeadAttentionForward:
             p_tmem_layout,
             v_smem_layout_staged,
             self.tile_sched_params,
+            b,
+            num_splits,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -521,8 +878,9 @@ class BlackwellFusedMultiHeadAttentionForward:
         self,
         qk_tiled_mma: cute.TiledMma,
         pv_tiled_mma: cute.TiledMma,
-        tma_atom_q: cute.CopyAtom,
+        tma_atom_q: Optional[cute.CopyAtom],
         mQ_qdl: cute.Tensor,
+        gmem_tiled_copy_q: Optional[cute.TiledCopy],
         tma_atom_k: cute.CopyAtom,
         mK_kdl: cute.Tensor,
         tma_atom_v: cute.CopyAtom,
@@ -530,6 +888,9 @@ class BlackwellFusedMultiHeadAttentionForward:
         mO_qdl: cute.Tensor,
         cum_seqlen_q: Optional[cute.Tensor],
         cum_seqlen_k: Optional[cute.Tensor],
+        mSeqUsedQ: Optional[cute.Tensor],
+        mSeqUsedK: Optional[cute.Tensor],
+        mPageTable: Optional[cute.Tensor],
         mLSE: Optional[cute.Tensor],
         scale_softmax_log2: Float32,
         scale_softmax: Float32,
@@ -541,7 +902,9 @@ class BlackwellFusedMultiHeadAttentionForward:
         k_smem_layout_staged: cute.ComposedLayout,
         p_tmem_layout_staged: cute.ComposedLayout,
         v_smem_layout_staged: cute.ComposedLayout,
-        tile_sched_params: FmhaStaticTileSchedulerParams | FmhaClcDynamicTileSchedulerParams,
+        tile_sched_params: FmhaStaticTileSchedulerParams | FmhaClcDynamicTileSchedulerParams | Hd256TwoCtaVarlenScheduler.Params,
+        batch_size: Int32,
+        num_splits: Int32,
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
@@ -549,7 +912,8 @@ class BlackwellFusedMultiHeadAttentionForward:
         # Prefetch tma desc
         #
         if warp_idx == self.load_warp_id:
-            cute.nvgpu.cpasync.prefetch_descriptor(tma_atom_q)
+            if cutlass.const_expr(self.use_tma_Q):
+                cute.nvgpu.cpasync.prefetch_descriptor(tma_atom_q)
             cute.nvgpu.cpasync.prefetch_descriptor(tma_atom_k)
             cute.nvgpu.cpasync.prefetch_descriptor(tma_atom_v)
 
@@ -562,15 +926,27 @@ class BlackwellFusedMultiHeadAttentionForward:
         smem = utils.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
 
-        load_q_producer, load_q_consumer = pipeline.PipelineTmaUmma.create(
-            num_stages=self.q_stage,
-            producer_group=make_thread_cooperative_group(len([self.load_warp_id])),
-            consumer_group=make_thread_cooperative_group(len([self.mma_warp_id])),
-            tx_count=self.tma_copy_q_bytes,
-            barrier_storage=storage.load_q_mbar_ptr.data_ptr(),
-            cta_layout_vmnk=cluster_layout_vmnk,
-            defer_sync=True,
-        ).make_participants()
+        if cutlass.const_expr(self.use_tma_Q):
+            load_q_pipeline = None
+            load_q_producer, load_q_consumer = pipeline.PipelineTmaUmma.create(
+                num_stages=self.q_stage,
+                producer_group=make_thread_cooperative_group(len([self.load_warp_id])),
+                consumer_group=make_thread_cooperative_group(len([self.mma_warp_id])),
+                tx_count=self.tma_copy_q_bytes,
+                barrier_storage=storage.load_q_mbar_ptr.data_ptr(),
+                cta_layout_vmnk=cluster_layout_vmnk,
+                defer_sync=True,
+            ).make_participants()
+        else:
+            load_q_pipeline = pipeline_custom.PipelineAsyncUmma.create(
+                num_stages=self.q_stage,
+                producer_group=make_thread_cooperative_group(self.threads_per_warp),
+                consumer_group=make_thread_cooperative_group(len([self.mma_warp_id])),
+                barrier_storage=storage.load_q_mbar_ptr.data_ptr(),
+                cta_layout_vmnk=cluster_layout_vmnk,
+                defer_sync=True,
+            )
+            load_q_producer, load_q_consumer = None, None
         load_kv_producer, load_kv_consumer = pipeline.PipelineTmaUmma.create(
             num_stages=self.kv_stage,
             producer_group=make_thread_cooperative_group(len([self.load_warp_id])),
@@ -742,7 +1118,11 @@ class BlackwellFusedMultiHeadAttentionForward:
             if warp_idx == self.empty_warp_id[_i]:
                 cute.arch.warpgroup_reg_dealloc(self.num_regs_other)
 
-        if cutlass.const_expr(self.use_clc_scheduler):
+        num_mma_tiles = cute.size(qk_tiled_mma.thr_id.shape)
+
+        if cutlass.const_expr(self.is_varlen_split_q(cum_seqlen_q)):
+            tile_sched = Hd256TwoCtaVarlenScheduler.create(tile_sched_params)
+        elif cutlass.const_expr(self.use_clc_scheduler):
             tile_sched = FmhaClcDynamicTileScheduler.create(
                 tile_sched_params,
                 cute.arch.block_idx(),
@@ -765,60 +1145,90 @@ class BlackwellFusedMultiHeadAttentionForward:
         # ///////////////////////////////////////////////////////////////////////////////
         if warp_idx == self.load_warp_id:
             cute.arch.warpgroup_reg_dealloc(self.num_regs_other)
+            tidx, _, _ = cute.arch.thread_idx()
+            tidx = tidx % self.threads_per_warp
+            q_producer_phase = Int32(1)
             while work_tile.is_valid_tile:
-                curr_block_coord = work_tile.tile_idx  # (q_tile_idx, 0, (head_idx, batch_idx))
-                mma_block_coord = (
-                    curr_block_coord[0] // cute.size(qk_tiled_mma.thr_id.shape),
-                    curr_block_coord[1],
-                    curr_block_coord[2],
+                curr_block_coord, mma_block_coord, batch_coord, split_idx = self.get_work_coords(
+                    work_tile,
+                    mma_tile_coord_v,
+                    batch_size,
+                    num_mma_tiles,
+                    cum_seqlen_q,
                 )
                 continue_cond = False
-                batch_coord = curr_block_coord[2][1]
-                seqlen_q = mQ_qdl.shape[0]
-                seqlen_k = mK_kdl.shape[0]
+                seqlen_q = self.get_static_seqlen_q(mQ_qdl)
+                seqlen_k = self.get_seqlen_k(
+                    batch_coord,
+                    mK_kdl,
+                    mPageTable=mPageTable,
+                    mCuSeqlensK=cum_seqlen_k,
+                    mSeqUsedK=mSeqUsedK,
+                )
                 cuseqlen_q = Int32(0)
                 cuseqlen_k = Int32(0)
-                block_offset = (
-                    Int32(0),
-                    Int32(0),
-                    Int32(0),
-                    ((Int32(0), Int32(0)), Int32(0)),
-                )
                 if cutlass.const_expr(cum_seqlen_q is not None):
                     cuseqlen_q = cum_seqlen_q[batch_coord]
                     seqlen_q = cum_seqlen_q[batch_coord + 1] - cuseqlen_q
                     if cutlass.const_expr(cum_seqlen_k is not None):
                         cuseqlen_k = cum_seqlen_k[batch_coord]
-                        seqlen_k = cum_seqlen_k[batch_coord + 1] - cuseqlen_k
-                    block_offset = (
-                        cuseqlen_q,
-                        cuseqlen_k,
-                        Int32(0),
-                        ((Int32(0), Int32(0)), Int32(0)),
-                    )
                     continue_cond = not FmhaStaticTileScheduler.check_valid_work_for_seqlen_q(
                         self.qk_mma_tiler[0],
                         mma_block_coord[0],
-                        seqlen_q,
+                        self.get_packed_seqlen_q(seqlen_q),
+                    )
+                elif cutlass.const_expr(mSeqUsedQ is not None):
+                    seqlen_q = mSeqUsedQ[batch_coord]
+                    continue_cond = not FmhaStaticTileScheduler.check_valid_work_for_seqlen_q(
+                        self.qk_mma_tiler[0],
+                        mma_block_coord[0],
+                        self.get_packed_seqlen_q(seqlen_q),
                     )
                 if not continue_cond:
-                    mQ_qdl_ = cute.domain_offset(cute.select(block_offset, mode=[0, 2, 3]), mQ_qdl)
-                    mK_kdl_ = cute.domain_offset(cute.select(block_offset, mode=[1, 2, 3]), mK_kdl)
-                    mV_dkl_ = cute.domain_offset(cute.select(block_offset, mode=[2, 1, 3]), mV_dkl)
+                    mQ_qdl_ = cute.domain_offset(self.get_q_offset(cuseqlen_q), mQ_qdl)
+                    mK_kdl_ = cute.domain_offset(self.get_k_offset(cuseqlen_k), mK_kdl)
+                    mV_dkl_ = cute.domain_offset(self.get_v_offset(cuseqlen_k), mV_dkl)
                     # Local tile partition global tensors
-                    q_cta_layout = cute.make_layout(
-                        cute.slice_(cluster_layout_vmnk, (0, 0, None, 0)).shape
-                    )
-                    # (bM, bK, loopM, loopK, loopL)
-                    gQ_qdl = cute.flat_divide(mQ_qdl_, cute.select(self.qk_mma_tiler, mode=[0, 2]))
-                    tSgQ_qdl = qk_thr_mma.partition_A(gQ_qdl)
-                    tQsQ, tQgQ_qdl = cute.nvgpu.cpasync.tma_partition(
-                        tma_atom_q,
-                        block_in_cluster_coord_vmnk[2],
-                        q_cta_layout,
-                        cute.group_modes(sQ, 0, 3),
-                        cute.group_modes(tSgQ_qdl, 0, 3),
-                    )
+                    if cutlass.const_expr(self.use_tma_Q):
+                        q_cta_layout = cute.make_layout(
+                            cute.slice_(cluster_layout_vmnk, (0, 0, None, 0)).shape
+                        )
+                        # (bM, bK, loopM, loopK, loopL)
+                        gQ_qdl = cute.flat_divide(
+                            mQ_qdl_, cute.select(self.qk_mma_tiler, mode=[0, 2])
+                        )
+                        tSgQ_qdl = qk_thr_mma.partition_A(gQ_qdl)
+                        tQsQ, tQgQ_qdl = cute.nvgpu.cpasync.tma_partition(
+                            tma_atom_q,
+                            block_in_cluster_coord_vmnk[2],
+                            q_cta_layout,
+                            cute.group_modes(sQ, 0, 3),
+                            cute.group_modes(tSgQ_qdl, 0, 3),
+                        )
+                        if cutlass.const_expr(self.pack_gqa):
+                            q_batch_coord = batch_coord
+                            tQgQ = tQgQ_qdl[
+                                None,
+                                mma_block_coord[0],
+                                None,
+                                mma_block_coord[2][0],
+                                q_batch_coord,
+                            ]
+                        else:
+                            q_head_coord = mma_block_coord[2][0]
+                            q_batch_coord = batch_coord
+                            tQgQ = tQgQ_qdl[
+                                None,
+                                mma_block_coord[0],
+                                None,
+                                (q_head_coord, q_batch_coord),
+                            ]
+                    else:
+                        tQgQ = None
+                        if cutlass.const_expr(self.pack_gqa):
+                            mQ_qd = mQ_qdl_[None, None, mma_block_coord[2][0], batch_coord]
+                        else:
+                            mQ_qd = mQ_qdl_[None, None, (mma_block_coord[2][0], batch_coord)]
                     kv_cta_layout = cute.make_layout(
                         cute.slice_(cluster_layout_vmnk, (0, None, 0, 0)).shape
                     )
@@ -841,161 +1251,299 @@ class BlackwellFusedMultiHeadAttentionForward:
                         cute.group_modes(sV, 0, 3),
                         cute.group_modes(tSgV_dkl, 0, 3),
                     )
-                    # ((atom_v, rest_v), RestK)
-                    tQgQ = tQgQ_qdl[None, mma_block_coord[0], None, mma_block_coord[2]]
-                    # ((atom_v, rest_v), RestN, RestK)
-                    tKgK = tKgK_kdl[None, None, None, mma_block_coord[2]]
-                    # ((atom_v, rest_v), RestN, RestK)
-                    tVgV = tVgV_dkl[None, None, None, mma_block_coord[2]]
+                    if cutlass.const_expr(mPageTable is None):
+                        kv_batch_coord = batch_coord
+                        kv_head_coord = mma_block_coord[2][0]
+                        # ((atom_v, rest_v), RestN, RestK)
+                        tKgK = tKgK_kdl[None, None, None, (kv_head_coord, kv_batch_coord)]
+                        # ((atom_v, rest_v), RestN, RestK)
+                        tVgV = tVgV_dkl[None, None, None, (kv_head_coord, kv_batch_coord)]
+                    else:
+                        kv_head_coord = mma_block_coord[2][0]
 
-                    seqlen_kv_loop_start, seqlen_kv_loop_steps = (
-                        FusedMask.get_trip_start_count_via_block_info(
-                            mma_block_coord,
-                            self.qk_mma_tiler,
-                            seqlen_q,
-                            seqlen_k,
-                            self.is_causal,
-                            self.is_local,
-                            window_size_left,
-                            window_size_right,
-                        )
+                    seqlen_kv_loop_start, seqlen_kv_loop_steps = self.get_trip_start_count(
+                        mma_block_coord[0],
+                        seqlen_q,
+                        seqlen_k,
+                        split_idx,
+                        num_splits,
+                        window_size_left,
+                        window_size_right,
                     )
-                    seqlen_kv_loop_end = seqlen_kv_loop_start + seqlen_kv_loop_steps
-                    # Q
-                    for iter in cutlass.range(self.iterations_qk, unroll=1):
-                        q_handle = load_q_producer.acquire_and_advance()
-                        cute.copy(
-                            tma_atom_q,
-                            tQgQ[None, iter],
-                            tQsQ[None, q_handle.index],
-                            tma_bar_ptr=q_handle.barrier,
-                        )
-
-                    # K0
-                    kv_coord = seqlen_kv_loop_start
-                    for iter in cutlass.range(self.iterations_qk, unroll=1):
-                        k_handle = load_kv_producer.acquire_and_advance()
-                        cute.copy(
-                            tma_atom_k,
-                            tKgK[None, kv_coord, iter],
-                            tKsK[None, k_handle.index],
-                            tma_bar_ptr=k_handle.barrier,
-                        )
-                    kv_coord += 1
-
-                    for i in cutlass.range(1, seqlen_kv_loop_steps, 1, unroll=1):
-                        # Ki
+                    if seqlen_kv_loop_steps > 0:
+                        seqlen_kv_loop_end = seqlen_kv_loop_start + seqlen_kv_loop_steps
+                        # Q
                         for iter in cutlass.range(self.iterations_qk, unroll=1):
-                            k_handle = load_kv_producer.acquire_and_advance()
-                            cute.copy(
-                                tma_atom_k,
-                                tKgK[None, kv_coord, iter],
-                                tKsK[None, k_handle.index],
-                                tma_bar_ptr=k_handle.barrier,
-                            )
-                        # Vi-1
-                        for iter in cutlass.range(self.iterations_pv, unroll=1):
-                            v_handle = load_kv_producer.acquire_and_advance()
-                            cute.copy(
-                                tma_atom_v,
-                                tVgV[None, iter, kv_coord - 1],
-                                tVsV[None, v_handle.index],
-                                tma_bar_ptr=v_handle.barrier,
-                            )
+                            if cutlass.const_expr(self.use_tma_Q):
+                                q_handle = load_q_producer.acquire_and_advance()
+                                cute.copy(
+                                    tma_atom_q,
+                                    tQgQ[None, iter],
+                                    tQsQ[None, q_handle.index],
+                                    tma_bar_ptr=q_handle.barrier,
+                                )
+                            else:
+                                self.load_Q_non_tma(
+                                    mQ_qd,
+                                    sQ,
+                                    gmem_tiled_copy_q,
+                                    load_q_pipeline,
+                                    tidx,
+                                    seqlen_q,
+                                    curr_block_coord[0],
+                                    iter,
+                                    stage=iter,
+                                    phase=q_producer_phase,
+                                )
+                        if cutlass.const_expr(not self.use_tma_Q):
+                            q_producer_phase ^= 1
+
+                        # K0
+                        kv_coord = seqlen_kv_loop_start
+                        if cutlass.const_expr(mPageTable is None):
+                            for iter in cutlass.range(self.iterations_qk, unroll=1):
+                                k_handle = load_kv_producer.acquire_and_advance()
+                                cute.copy(
+                                    tma_atom_k,
+                                    tKgK[None, kv_coord, iter],
+                                    tKsK[None, k_handle.index],
+                                    tma_bar_ptr=k_handle.barrier,
+                                )
+                        else:
+                            page_idx = mPageTable[batch_coord, kv_coord]
+                            kv_page_coord = (kv_head_coord, page_idx)
+                            for iter in cutlass.range(self.iterations_qk, unroll=1):
+                                k_handle = load_kv_producer.acquire_and_advance()
+                                cute.copy(
+                                    tma_atom_k,
+                                    tKgK_kdl[None, 0, iter, kv_page_coord],
+                                    tKsK[None, k_handle.index],
+                                    tma_bar_ptr=k_handle.barrier,
+                                )
                         kv_coord += 1
-                    # Vend
-                    for iter in cutlass.range(self.iterations_pv, unroll=1):
-                        v_handle = load_kv_producer.acquire_and_advance()
-                        cute.copy(
-                            tma_atom_v,
-                            tVgV[None, iter, seqlen_kv_loop_end - 1],
-                            tVsV[None, v_handle.index],
-                            tma_bar_ptr=v_handle.barrier,
-                        )
+
+                        for i in cutlass.range(1, seqlen_kv_loop_steps, 1, unroll=1):
+                            # Ki
+                            if cutlass.const_expr(mPageTable is None):
+                                for iter in cutlass.range(self.iterations_qk, unroll=1):
+                                    k_handle = load_kv_producer.acquire_and_advance()
+                                    cute.copy(
+                                        tma_atom_k,
+                                        tKgK[None, kv_coord, iter],
+                                        tKsK[None, k_handle.index],
+                                        tma_bar_ptr=k_handle.barrier,
+                                    )
+                                # Vi-1
+                                for iter in cutlass.range(self.iterations_pv, unroll=1):
+                                    v_handle = load_kv_producer.acquire_and_advance()
+                                    cute.copy(
+                                        tma_atom_v,
+                                        tVgV[None, iter, kv_coord - 1],
+                                        tVsV[None, v_handle.index],
+                                        tma_bar_ptr=v_handle.barrier,
+                                    )
+                            else:
+                                page_idx = mPageTable[batch_coord, kv_coord]
+                                kv_page_coord = (kv_head_coord, page_idx)
+                                for iter in cutlass.range(self.iterations_qk, unroll=1):
+                                    k_handle = load_kv_producer.acquire_and_advance()
+                                    cute.copy(
+                                        tma_atom_k,
+                                        tKgK_kdl[None, 0, iter, kv_page_coord],
+                                        tKsK[None, k_handle.index],
+                                        tma_bar_ptr=k_handle.barrier,
+                                    )
+                                prev_page_idx = mPageTable[batch_coord, kv_coord - 1]
+                                prev_kv_page_coord = (kv_head_coord, prev_page_idx)
+                                for iter in cutlass.range(self.iterations_pv, unroll=1):
+                                    v_handle = load_kv_producer.acquire_and_advance()
+                                    cute.copy(
+                                        tma_atom_v,
+                                        tVgV_dkl[None, iter, 0, prev_kv_page_coord],
+                                        tVsV[None, v_handle.index],
+                                        tma_bar_ptr=v_handle.barrier,
+                                    )
+                            kv_coord += 1
+                        # Vend
+                        if cutlass.const_expr(mPageTable is None):
+                            for iter in cutlass.range(self.iterations_pv, unroll=1):
+                                v_handle = load_kv_producer.acquire_and_advance()
+                                cute.copy(
+                                    tma_atom_v,
+                                    tVgV[None, iter, seqlen_kv_loop_end - 1],
+                                    tVsV[None, v_handle.index],
+                                    tma_bar_ptr=v_handle.barrier,
+                                )
+                        else:
+                            last_page_idx = mPageTable[batch_coord, seqlen_kv_loop_end - 1]
+                            last_kv_page_coord = (kv_head_coord, last_page_idx)
+                            for iter in cutlass.range(self.iterations_pv, unroll=1):
+                                v_handle = load_kv_producer.acquire_and_advance()
+                                cute.copy(
+                                    tma_atom_v,
+                                    tVgV_dkl[None, iter, 0, last_kv_page_coord],
+                                    tVsV[None, v_handle.index],
+                                    tma_bar_ptr=v_handle.barrier,
+                                )
 
                 work_tile = tile_sched.advance_to_next_work()
                 # End of persistent scheduler loop
             load_kv_producer.tail()
-            load_q_producer.tail()
+            if cutlass.const_expr(self.use_tma_Q):
+                load_q_producer.tail()
+            else:
+                load_q_pipeline.producer_acquire_w_index_phase(self.q_stage - 1, q_producer_phase)
 
         # ///////////////////////////////////////////////////////////////////////////////
         #  MMA
         # ///////////////////////////////////////////////////////////////////////////////
         if warp_idx == self.mma_warp_id:
             cute.arch.warpgroup_reg_dealloc(self.num_regs_other)
+            mma_q_consumer_phase = Int32(0)
 
             while work_tile.is_valid_tile:
-                curr_block_coord = work_tile.tile_idx
-                mma_block_coord = (
-                    curr_block_coord[0] // cute.size(qk_tiled_mma.thr_id.shape),
-                    curr_block_coord[1],
-                    curr_block_coord[2],
+                curr_block_coord, mma_block_coord, batch_coord, split_idx = self.get_work_coords(
+                    work_tile,
+                    mma_tile_coord_v,
+                    batch_size,
+                    num_mma_tiles,
+                    cum_seqlen_q,
                 )
                 continue_cond = False
-                seqlen_q = mQ_qdl.shape[0]
-                seqlen_k = mK_kdl.shape[0]
-                batch_coord = curr_block_coord[2][1]
+                seqlen_q = self.get_static_seqlen_q(mQ_qdl)
+                seqlen_k = self.get_seqlen_k(
+                    batch_coord,
+                    mK_kdl,
+                    mPageTable=mPageTable,
+                    mCuSeqlensK=cum_seqlen_k,
+                    mSeqUsedK=mSeqUsedK,
+                )
                 if cutlass.const_expr(cum_seqlen_q is not None):
                     cuseqlen_q = cum_seqlen_q[batch_coord]
                     seqlen_q = cum_seqlen_q[batch_coord + 1] - cuseqlen_q
                     continue_cond = not FmhaStaticTileScheduler.check_valid_work_for_seqlen_q(
                         self.qk_mma_tiler[0],
                         mma_block_coord[0],
-                        seqlen_q,
+                        self.get_packed_seqlen_q(seqlen_q),
+                    )
+                elif cutlass.const_expr(mSeqUsedQ is not None):
+                    seqlen_q = mSeqUsedQ[batch_coord]
+                    continue_cond = not FmhaStaticTileScheduler.check_valid_work_for_seqlen_q(
+                        self.qk_mma_tiler[0],
+                        mma_block_coord[0],
+                        self.get_packed_seqlen_q(seqlen_q),
                     )
 
                 if not continue_cond:
-                    if cutlass.const_expr(cum_seqlen_k is not None):
-                        cuseqlen_k = cum_seqlen_k[batch_coord]
-                        seqlen_k = cum_seqlen_k[batch_coord + 1] - cuseqlen_k
-
-                    seqlen_kv_loop_start, seqlen_kv_loop_steps = (
-                        FusedMask.get_trip_start_count_via_block_info(
-                            mma_block_coord,
-                            self.qk_mma_tiler,
-                            seqlen_q,
-                            seqlen_k,
-                            self.is_causal,
-                            self.is_local,
-                            window_size_left,
-                            window_size_right,
+                    seqlen_kv_loop_start, seqlen_kv_loop_steps = self.get_trip_start_count(
+                        mma_block_coord[0],
+                        seqlen_q,
+                        seqlen_k,
+                        split_idx,
+                        num_splits,
+                        window_size_left,
+                        window_size_right,
+                    )
+                    if seqlen_kv_loop_steps > 0:
+                        cta_rank_in_cluster = cute.arch.make_warp_uniform(
+                            cute.arch.block_idx_in_cluster()
                         )
-                    )
-                    seqlen_kv_loop_end = seqlen_kv_loop_start + seqlen_kv_loop_steps
-
-                    cta_rank_in_cluster = cute.arch.make_warp_uniform(
-                        cute.arch.block_idx_in_cluster()
-                    )
-                    is_leader_cta = cta_rank_in_cluster % 2 == 0
-                    load_q_releaser = load_q_consumer.clone()
-                    pv_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
-                    if seqlen_kv_loop_steps > 1:
-                        # QK0
-                        if is_leader_cta:
-                            s_handle = mma_s_producer.acquire_and_advance()
-                            tStS_slice = tStS[None, None, None, s_handle.index]
-                            qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
-                            for iter in cutlass.range(self.iterations_qk, unroll=1):
-                                load_q_consumer.wait_and_advance()
-                                tSrQ_slice = tSrQ[None, None, None, iter]
-                                k_handle = load_kv_consumer.wait_and_advance()
-                                tSrK_trans_slice = tSrK[None, None, None, k_handle.index]
-                                num_kphases = cute.size(tSrQ_slice, mode=[2])
-                                for kphase_idx in cutlass.range(num_kphases, unroll_full=True):
-                                    kphase_coord = (None, None, kphase_idx)
-                                    cute.gemm(
-                                        qk_tiled_mma,
-                                        tStS_slice,
-                                        tSrQ_slice[kphase_coord],
-                                        tSrK_trans_slice[kphase_coord],
-                                        tStS_slice,
-                                    )
-                                    qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
-                                k_handle.release()
-                            s_handle.commit()
-                        for i in cutlass.range(1, seqlen_kv_loop_steps - 1, 1, unroll=1):
-                            # QKi
+                        is_leader_cta = cta_rank_in_cluster % 2 == 0
+                        if cutlass.const_expr(self.use_tma_Q):
+                            load_q_releaser = load_q_consumer.clone()
+                        else:
+                            load_q_releaser = None
+                        pv_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
+                        pv_should_accumulate = False
+                        if seqlen_kv_loop_steps > 1:
+                            # QK0
                             if is_leader_cta:
+                                s_handle = mma_s_producer.acquire_and_advance()
+                                tStS_slice = tStS[None, None, None, s_handle.index]
+                                qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
+                                for iter in cutlass.range(self.iterations_qk, unroll=1):
+                                    if cutlass.const_expr(self.use_tma_Q):
+                                        load_q_consumer.wait_and_advance()
+                                    else:
+                                        load_q_pipeline.consumer_wait_w_index_phase(
+                                            iter, mma_q_consumer_phase
+                                        )
+                                    tSrQ_slice = tSrQ[None, None, None, iter]
+                                    k_handle = load_kv_consumer.wait_and_advance()
+                                    tSrK_trans_slice = tSrK[None, None, None, k_handle.index]
+                                    num_kphases = cute.size(tSrQ_slice, mode=[2])
+                                    for kphase_idx in cutlass.range(num_kphases, unroll_full=True):
+                                        kphase_coord = (None, None, kphase_idx)
+                                        cute.gemm(
+                                            qk_tiled_mma,
+                                            tStS_slice,
+                                            tSrQ_slice[kphase_coord],
+                                            tSrK_trans_slice[kphase_coord],
+                                            tStS_slice,
+                                        )
+                                        qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                                    k_handle.release()
+                                s_handle.commit()
+                            for i in cutlass.range(1, seqlen_kv_loop_steps - 1, 1, unroll=1):
+                                # QKi
+                                if is_leader_cta:
+                                    s_handle = mma_s_producer.acquire_and_advance()
+                                    tStS_slice = tStS[None, None, None, s_handle.index]
+                                    qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
+                                    for iter in cutlass.range(self.iterations_qk, unroll=1):
+                                        tSrQ_slice = tSrQ[None, None, None, iter]
+                                        k_handle = load_kv_consumer.wait_and_advance()
+                                        tSrK_trans_slice = tSrK[None, None, None, k_handle.index]
+                                        num_kphases = cute.size(tSrQ_slice, mode=[2])
+                                        for kphase_idx in cutlass.range(num_kphases, unroll_full=True):
+                                            kphase_coord = (None, None, kphase_idx)
+                                            cute.gemm(
+                                                qk_tiled_mma,
+                                                tStS_slice,
+                                                tSrQ_slice[kphase_coord],
+                                                tSrK_trans_slice[kphase_coord],
+                                                tStS_slice,
+                                            )
+                                            qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                                        k_handle.release()
+                                    s_handle.commit()
+
+                                    # PVi-1
+                                    p_handle = p_mma_consumer.wait_and_advance()
+                                    o_handle = mma_corr_producer.acquire_and_advance()
+                                    pv_whether_acc = pv_tiled_mma.get(tcgen05.Field.ACCUMULATE)
+                                    p_stage = p_handle.index
+                                    for iter in cutlass.range(self.iterations_pv, unroll=1):
+                                        v_handle = load_kv_consumer.wait_and_advance()
+                                        pv_tiled_mma.set(tcgen05.Field.ACCUMULATE, pv_whether_acc)
+                                        tOtO_slice = tOtO_staged[None, None, None, iter]
+                                        tStS_slice = tStS[None, None, None, p_stage]
+                                        tP = cute.make_tensor(
+                                            tStS_slice.iterator, p_tmem_layout_staged.outer
+                                        )
+                                        tOrP = pv_thr_mma.make_fragment_A(tP)
+                                        tOrP_slice = cute.make_tensor(
+                                            cute.recast_ptr(tStS_slice.iterator, dtype=self.q_dtype),
+                                            tOrP.layout,
+                                        )
+                                        tOrV_slice = tOrV[None, None, None, v_handle.index]
+                                        num_kphases = cute.size(tOrV_slice, mode=[2])
+                                        for kphase_idx in cutlass.range(num_kphases, unroll_full=True):
+                                            kphase_coord = (None, None, kphase_idx)
+                                            cute.gemm(
+                                                pv_tiled_mma,
+                                                tOtO_slice,
+                                                tOrP_slice[kphase_coord],
+                                                tOrV_slice[kphase_coord],
+                                                tOtO_slice,
+                                            )
+                                            pv_tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                                        v_handle.release()
+                                    o_handle.commit()
+                                    p_handle.release()
+                                    pv_should_accumulate = True
+                            if is_leader_cta:
+                                # QKend
                                 s_handle = mma_s_producer.acquire_and_advance()
                                 tStS_slice = tStS[None, None, None, s_handle.index]
                                 qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
@@ -1015,17 +1563,25 @@ class BlackwellFusedMultiHeadAttentionForward:
                                         )
                                         qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
                                     k_handle.release()
+                                    if cutlass.const_expr(self.use_tma_Q):
+                                        load_q_releaser.release()
+                                        load_q_releaser.advance()
+                                    else:
+                                        load_q_pipeline.consumer_release_w_index(iter)
                                 s_handle.commit()
+                                if cutlass.const_expr(not self.use_tma_Q):
+                                    mma_q_consumer_phase ^= 1
 
-                                # PVi-1
+                                # PVend-1
                                 p_handle = p_mma_consumer.wait_and_advance()
                                 o_handle = mma_corr_producer.acquire_and_advance()
                                 pv_whether_acc = pv_tiled_mma.get(tcgen05.Field.ACCUMULATE)
+                                p_stage = p_handle.index
                                 for iter in cutlass.range(self.iterations_pv, unroll=1):
                                     v_handle = load_kv_consumer.wait_and_advance()
                                     pv_tiled_mma.set(tcgen05.Field.ACCUMULATE, pv_whether_acc)
                                     tOtO_slice = tOtO_staged[None, None, None, iter]
-                                    tStS_slice = tStS[None, None, None, p_handle.index]
+                                    tStS_slice = tStS[None, None, None, p_stage]
                                     tP = cute.make_tensor(
                                         tStS_slice.iterator, p_tmem_layout_staged.outer
                                     )
@@ -1049,43 +1605,55 @@ class BlackwellFusedMultiHeadAttentionForward:
                                     v_handle.release()
                                 o_handle.commit()
                                 p_handle.release()
-                        if is_leader_cta:
-                            # QKend
-                            s_handle = mma_s_producer.acquire_and_advance()
-                            tStS_slice = tStS[None, None, None, s_handle.index]
-                            qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
-                            for iter in cutlass.range(self.iterations_qk, unroll=1):
-                                tSrQ_slice = tSrQ[None, None, None, iter]
-                                k_handle = load_kv_consumer.wait_and_advance()
-                                tSrK_trans_slice = tSrK[None, None, None, k_handle.index]
-                                num_kphases = cute.size(tSrQ_slice, mode=[2])
-                                for kphase_idx in cutlass.range(num_kphases, unroll_full=True):
-                                    kphase_coord = (None, None, kphase_idx)
-                                    cute.gemm(
-                                        qk_tiled_mma,
-                                        tStS_slice,
-                                        tSrQ_slice[kphase_coord],
-                                        tSrK_trans_slice[kphase_coord],
-                                        tStS_slice,
-                                    )
-                                    qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
-                                k_handle.release()
-                                load_q_releaser.release()
-                                load_q_releaser.advance()
-                            s_handle.commit()
+                        else:
+                            if is_leader_cta:
+                                # QK0
+                                s_handle = mma_s_producer.acquire_and_advance()
+                                tStS_slice = tStS[None, None, None, s_handle.index]
+                                qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
+                                for iter in cutlass.range(self.iterations_qk, unroll=1):
+                                    if cutlass.const_expr(self.use_tma_Q):
+                                        load_q_consumer.wait_and_advance()
+                                    else:
+                                        load_q_pipeline.consumer_wait_w_index_phase(
+                                            iter, mma_q_consumer_phase
+                                        )
+                                    tSrQ_slice = tSrQ[None, None, None, iter]
+                                    k_handle = load_kv_consumer.wait_and_advance()
+                                    tSrK_trans_slice = tSrK[None, None, None, k_handle.index]
+                                    num_kphases = cute.size(tSrQ_slice, mode=[2])
+                                    for kphase_idx in cutlass.range(num_kphases, unroll_full=True):
+                                        kphase_coord = (None, None, kphase_idx)
+                                        cute.gemm(
+                                            qk_tiled_mma,
+                                            tStS_slice,
+                                            tSrQ_slice[kphase_coord],
+                                            tSrK_trans_slice[kphase_coord],
+                                            tStS_slice,
+                                        )
+                                        qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                                    k_handle.release()
+                                    if cutlass.const_expr(self.use_tma_Q):
+                                        load_q_releaser.release()
+                                        load_q_releaser.advance()
+                                    else:
+                                        load_q_pipeline.consumer_release_w_index(iter)
+                                s_handle.commit()
+                                if cutlass.const_expr(not self.use_tma_Q):
+                                    mma_q_consumer_phase ^= 1
 
-                            # PVend-1
+                        if is_leader_cta:
+                            # PVend
                             p_handle = p_mma_consumer.wait_and_advance()
                             o_handle = mma_corr_producer.acquire_and_advance()
                             pv_whether_acc = pv_tiled_mma.get(tcgen05.Field.ACCUMULATE)
+                            p_stage = p_handle.index
                             for iter in cutlass.range(self.iterations_pv, unroll=1):
                                 v_handle = load_kv_consumer.wait_and_advance()
                                 pv_tiled_mma.set(tcgen05.Field.ACCUMULATE, pv_whether_acc)
                                 tOtO_slice = tOtO_staged[None, None, None, iter]
-                                tStS_slice = tStS[None, None, None, p_handle.index]
-                                tP = cute.make_tensor(
-                                    tStS_slice.iterator, p_tmem_layout_staged.outer
-                                )
+                                tStS_slice = tStS[None, None, None, p_stage]
+                                tP = cute.make_tensor(tStS_slice.iterator, p_tmem_layout_staged.outer)
                                 tOrP = pv_thr_mma.make_fragment_A(tP)
                                 tOrP_slice = cute.make_tensor(
                                     cute.recast_ptr(tStS_slice.iterator, dtype=self.q_dtype),
@@ -1106,64 +1674,6 @@ class BlackwellFusedMultiHeadAttentionForward:
                                 v_handle.release()
                             o_handle.commit()
                             p_handle.release()
-                    else:
-                        if is_leader_cta:
-                            # QK0
-                            s_handle = mma_s_producer.acquire_and_advance()
-                            tStS_slice = tStS[None, None, None, s_handle.index]
-                            qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
-                            for iter in cutlass.range(self.iterations_qk, unroll=1):
-                                load_q_consumer.wait_and_advance()
-                                tSrQ_slice = tSrQ[None, None, None, iter]
-                                k_handle = load_kv_consumer.wait_and_advance()
-                                tSrK_trans_slice = tSrK[None, None, None, k_handle.index]
-                                num_kphases = cute.size(tSrQ_slice, mode=[2])
-                                for kphase_idx in cutlass.range(num_kphases, unroll_full=True):
-                                    kphase_coord = (None, None, kphase_idx)
-                                    cute.gemm(
-                                        qk_tiled_mma,
-                                        tStS_slice,
-                                        tSrQ_slice[kphase_coord],
-                                        tSrK_trans_slice[kphase_coord],
-                                        tStS_slice,
-                                    )
-                                    qk_tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
-                                k_handle.release()
-                                load_q_releaser.release()
-                                load_q_releaser.advance()
-                            s_handle.commit()
-
-                    if is_leader_cta:
-                        # PVend
-                        p_handle = p_mma_consumer.wait_and_advance()
-                        o_handle = mma_corr_producer.acquire_and_advance()
-                        pv_whether_acc = pv_tiled_mma.get(tcgen05.Field.ACCUMULATE)
-                        for iter in cutlass.range(self.iterations_pv, unroll=1):
-                            v_handle = load_kv_consumer.wait_and_advance()
-                            pv_tiled_mma.set(tcgen05.Field.ACCUMULATE, pv_whether_acc)
-                            tOtO_slice = tOtO_staged[None, None, None, iter]
-                            tStS_slice = tStS[None, None, None, p_handle.index]
-                            tP = cute.make_tensor(tStS_slice.iterator, p_tmem_layout_staged.outer)
-                            tOrP = pv_thr_mma.make_fragment_A(tP)
-                            tOrP_slice = cute.make_tensor(
-                                cute.recast_ptr(tStS_slice.iterator, dtype=self.q_dtype),
-                                tOrP.layout,
-                            )
-                            tOrV_slice = tOrV[None, None, None, v_handle.index]
-                            num_kphases = cute.size(tOrV_slice, mode=[2])
-                            for kphase_idx in cutlass.range(num_kphases, unroll_full=True):
-                                kphase_coord = (None, None, kphase_idx)
-                                cute.gemm(
-                                    pv_tiled_mma,
-                                    tOtO_slice,
-                                    tOrP_slice[kphase_coord],
-                                    tOrV_slice[kphase_coord],
-                                    tOtO_slice,
-                                )
-                                pv_tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
-                            v_handle.release()
-                        o_handle.commit()
-                        p_handle.release()
                 work_tile = tile_sched.advance_to_next_work()
             # End of persistent scheduler loop
             mma_s_producer.tail()
@@ -1174,16 +1684,22 @@ class BlackwellFusedMultiHeadAttentionForward:
             cute.arch.warpgroup_reg_alloc(self.num_regs_softmax)
 
             while work_tile.is_valid_tile:
-                curr_block_coord = work_tile.tile_idx
-                mma_block_coord = (
-                    curr_block_coord[0] // cute.size(qk_tiled_mma.thr_id.shape),
-                    curr_block_coord[1],
-                    curr_block_coord[2],
+                curr_block_coord, mma_block_coord, batch_coord, split_idx = self.get_work_coords(
+                    work_tile,
+                    mma_tile_coord_v,
+                    batch_size,
+                    num_mma_tiles,
+                    cum_seqlen_q,
                 )
-                batch_coord = curr_block_coord[2][1]
                 continue_cond = False
-                seqlen_q = mQ_qdl.shape[0]
-                seqlen_k = mK_kdl.shape[0]
+                seqlen_q = self.get_static_seqlen_q(mQ_qdl)
+                seqlen_k = self.get_seqlen_k(
+                    batch_coord,
+                    mK_kdl,
+                    mPageTable=mPageTable,
+                    mCuSeqlensK=cum_seqlen_k,
+                    mSeqUsedK=mSeqUsedK,
+                )
                 cuseqlen_q = Int32(0)
                 if cutlass.const_expr(cum_seqlen_q is not None):
                     cuseqlen_q = cum_seqlen_q[batch_coord]
@@ -1191,37 +1707,38 @@ class BlackwellFusedMultiHeadAttentionForward:
                     continue_cond = not FmhaStaticTileScheduler.check_valid_work_for_seqlen_q(
                         self.qk_mma_tiler[0],
                         mma_block_coord[0],
-                        seqlen_q,
+                        self.get_packed_seqlen_q(seqlen_q),
+                    )
+                elif cutlass.const_expr(mSeqUsedQ is not None):
+                    seqlen_q = mSeqUsedQ[batch_coord]
+                    continue_cond = not FmhaStaticTileScheduler.check_valid_work_for_seqlen_q(
+                        self.qk_mma_tiler[0],
+                        mma_block_coord[0],
+                        self.get_packed_seqlen_q(seqlen_q),
                     )
                 if not continue_cond:
-                    if cutlass.const_expr(cum_seqlen_k is not None):
-                        cuseqlen_k = cum_seqlen_k[batch_coord]
-                        seqlen_k = cum_seqlen_k[batch_coord + 1] - cuseqlen_k
-
                     row_max = -Float32.inf
                     row_max_prev = -Float32.inf
                     row_sum = 0.0
 
-                    start_count, trip_count = FusedMask.get_trip_start_count_via_block_info(
-                        mma_block_coord,
-                        self.qk_mma_tiler,
+                    start_count, trip_count = self.get_trip_start_count(
+                        mma_block_coord[0],
                         seqlen_q,
                         seqlen_k,
-                        self.is_causal,
-                        self.is_local,
+                        split_idx,
+                        num_splits,
                         window_size_left,
                         window_size_right,
                     )
                     end_count = start_count + trip_count
                     if cutlass.const_expr(self.use_semantic_trip_range):
                         n_block_min_causal_local_mask, n_block_min_before_local_mask = (
-                            FusedMask.get_trip_mask_bounds_via_block_info(
-                                mma_block_coord,
-                                self.qk_mma_tiler,
+                            self.get_trip_mask_bounds(
+                                mma_block_coord[0],
                                 seqlen_q,
                                 seqlen_k,
-                                self.is_causal,
-                                self.is_local,
+                                split_idx,
+                                num_splits,
                                 window_size_left,
                                 window_size_right,
                             )
@@ -1270,6 +1787,7 @@ class BlackwellFusedMultiHeadAttentionForward:
                         sSum,
                         sum_producer,
                         curr_block_coord,
+                        split_idx,
                         seqlen_q,
                         cum_seqlen_q,
                         cuseqlen_q,
@@ -1286,15 +1804,21 @@ class BlackwellFusedMultiHeadAttentionForward:
             cute.arch.warpgroup_reg_dealloc(self.num_regs_correction)
 
             while work_tile.is_valid_tile:
-                curr_block_coord = work_tile.tile_idx
-                mma_block_coord = (
-                    curr_block_coord[0] // cute.size(qk_tiled_mma.thr_id.shape),
-                    curr_block_coord[1],
-                    curr_block_coord[2],
+                curr_block_coord, mma_block_coord, batch_coord, split_idx = self.get_work_coords(
+                    work_tile,
+                    mma_tile_coord_v,
+                    batch_size,
+                    num_mma_tiles,
+                    cum_seqlen_q,
                 )
-                batch_coord = curr_block_coord[2][1]
-                seqlen_q = mQ_qdl.shape[0]
-                seqlen_k = mK_kdl.shape[0]
+                seqlen_q = self.get_static_seqlen_q(mQ_qdl)
+                seqlen_k = self.get_seqlen_k(
+                    batch_coord,
+                    mK_kdl,
+                    mPageTable=mPageTable,
+                    mCuSeqlensK=cum_seqlen_k,
+                    mSeqUsedK=mSeqUsedK,
+                )
                 continue_cond = False
                 cuseqlen_q = Int32(0)
                 if cutlass.const_expr(cum_seqlen_q is not None):
@@ -1303,25 +1827,20 @@ class BlackwellFusedMultiHeadAttentionForward:
                     continue_cond = not FmhaStaticTileScheduler.check_valid_work_for_seqlen_q(
                         self.qk_mma_tiler[0],
                         mma_block_coord[0],
-                        seqlen_q,
+                        self.get_packed_seqlen_q(seqlen_q),
+                    )
+                elif cutlass.const_expr(mSeqUsedQ is not None):
+                    seqlen_q = mSeqUsedQ[batch_coord]
+                    continue_cond = not FmhaStaticTileScheduler.check_valid_work_for_seqlen_q(
+                        self.qk_mma_tiler[0],
+                        mma_block_coord[0],
+                        self.get_packed_seqlen_q(seqlen_q),
                     )
 
                 if not continue_cond:
-                    if cutlass.const_expr(cum_seqlen_k is not None):
-                        cuseqlen_k = cum_seqlen_k[batch_coord]
-                        seqlen_k = cum_seqlen_k[batch_coord + 1] - cuseqlen_k
-
                     mO_qdl_eff = mO_qdl
                     if cutlass.const_expr(cum_seqlen_q is not None):
-                        block_offset_o = (
-                            cuseqlen_q,
-                            Int32(0),
-                            Int32(0),
-                            ((Int32(0), Int32(0)), Int32(0)),
-                        )
-                        mO_qdl_eff = cute.domain_offset(
-                            cute.select(block_offset_o, mode=[0, 2, 3]), mO_qdl
-                        )
+                        mO_qdl_eff = cute.domain_offset(self.get_o_offset(cuseqlen_q), mO_qdl)
 
                     # (bM, bN, loopM, loopN, loopL)
                     gO_qdl = cute.flat_divide(
@@ -1332,41 +1851,55 @@ class BlackwellFusedMultiHeadAttentionForward:
                         cute.select(self.pv_block_tiler, mode=[0, 1]),
                     )
 
-                    _, seqlen_kv_loop_steps = FusedMask.get_trip_start_count_via_block_info(
-                        mma_block_coord,
-                        self.qk_mma_tiler,
+                    _, seqlen_kv_loop_steps = self.get_trip_start_count(
+                        mma_block_coord[0],
                         seqlen_q,
                         seqlen_k,
-                        self.is_causal,
-                        self.is_local,
+                        split_idx,
+                        num_splits,
                         window_size_left,
                         window_size_right,
                     )
-                    gO_staged = gO_qdl[None, None, curr_block_coord[0], None, curr_block_coord[2]]
-                    cO_staged = cO_qdl[None, None, curr_block_coord[0], None, curr_block_coord[2]]
-                    cS = cute.make_identity_tensor((self.qk_mma_tiler[0], self.qk_mma_tiler[1]))
-                    tScS = qk_thr_mma.partition_C(cS)
+                    if seqlen_kv_loop_steps > 0:
+                        if cutlass.const_expr(self.is_varlen_split_q(cum_seqlen_q)):
+                            gO_staged = None
+                            cO_staged = None
+                        else:
+                            gO_staged = gO_qdl[None, None, curr_block_coord[0], None, curr_block_coord[2]]
+                            cO_staged = cO_qdl[None, None, curr_block_coord[0], None, curr_block_coord[2]]
+                        cS = cute.make_identity_tensor((self.qk_mma_tiler[0], self.qk_mma_tiler[1]))
+                        tScS = qk_thr_mma.partition_C(cS)
 
-                    # Empty step as the first step is no need for correction
-                    stats_handle = s_corr_consumer.wait_and_advance()
-                    stats_handle.release()
-                    for step in cutlass.range(1, seqlen_kv_loop_steps, 1, unroll=1):
-                        # Oi-1 -> Oi
-                        mma_corr_consumer, s_corr_consumer = self.correction_rescale(
-                            scale_softmax_log2,
-                            (s_corr_consumer, tStS, tScS),
-                            (mma_corr_consumer, tOtO_staged, cO_staged),
+                        # Empty step as the first step is no need for correction
+                        stats_handle = s_corr_consumer.wait_and_advance()
+                        stats_handle.release()
+                        for step in cutlass.range(1, seqlen_kv_loop_steps, 1, unroll=1):
+                            # Oi-1 -> Oi
+                            mma_corr_consumer, s_corr_consumer = self.correction_rescale(
+                                scale_softmax_log2,
+                                (s_corr_consumer, tStS, tScS),
+                                (mma_corr_consumer, tOtO_staged),
+                                self.epi_tile,
+                            )
+                        # O_partial -> O_final
+                        mma_corr_consumer, sum_consumer = self.correction_epilog(
+                            (seqlen_q, scale_output),
+                            (sum_consumer, sSum),
+                            (
+                                mma_corr_consumer,
+                                mO_qdl_eff,
+                                gO_staged,
+                                cO_staged,
+                                tOtO_staged,
+                                curr_block_coord,
+                                split_idx,
+                                cum_seqlen_q,
+                            ),
                             self.epi_tile,
                         )
-                    # O_partial -> O_final
-                    mma_corr_consumer, sum_consumer = self.correction_epilog(
-                        (seqlen_q, scale_output),
-                        (sum_consumer, sSum),
-                        (mma_corr_consumer, gO_staged, cO_staged, tOtO_staged),
-                        self.epi_tile,
-                    )
                 work_tile = tile_sched.advance_to_next_work()
-            # NOTE: tmem.free() moved to kernel end to enable cluster-wide sync
+            # NOTE: TMEM deallocation stays at kernel end so all local pipelines drain
+            # before the CTA barrier and allocator-managed 2CTA free handshake.
 
         # ///////////////////////////////////////////////////////////////////////////////
         #  Scheduler Warp (only for CLC dynamic scheduler)
@@ -1395,14 +1928,51 @@ class BlackwellFusedMultiHeadAttentionForward:
         # ///////////////////////////////////////////////////////////////////////////////
         #  Cooperative TMEM Deallocation (2CTA)
         # ///////////////////////////////////////////////////////////////////////////////
-        # All warps (including scheduler) have finished by this point.
-        # Cluster-wide sync ensures both CTAs reach here before dealloc.
-        cute.arch.cluster_arrive()
-        cute.arch.cluster_wait()
+        # Match the generic SM100 path:
+        # 1. allocator warp relinquishes the alloc permit,
+        # 2. CTA-wide barrier ensures no local warp still uses TMEM,
+        # 3. TmemAllocator.free() performs the 2CTA peer mbarrier handshake.
         tmem.relinquish_alloc_permit()
+        self.tmem_alloc_barrier.arrive_and_wait()
         tmem.free(tmem_ptr)
 
         return
+
+    def load_Q_non_tma(
+        self,
+        mQ_qd: cute.Tensor,
+        sQ: cute.Tensor,
+        gmem_tiled_copy_q: cute.TiledCopy,
+        pipeline_q: pipeline_custom.PipelineAsyncUmma,
+        tidx: Int32,
+        seqlen_q: Int32,
+        m_block: Int32,
+        q_slice_idx: Int32,
+        stage: int,
+        phase: Int32,
+    ):
+        pipeline_q.producer_acquire_w_index_phase(stage, phase)
+        pack_gqa = PackGQA(
+            self.m_block_size,
+            self.qk_mma_tiler[2],
+            False,
+            self.qhead_per_kvhead,
+        )
+        sQ_stage = sQ[None, None, None, stage]
+        sQ_pi = cute.make_tensor(
+            sQ_stage.iterator,
+            cute.make_layout(
+                (sQ_stage.shape[0][0], (sQ_stage.shape[0][1], sQ_stage.shape[2])),
+                stride=(sQ_stage.stride[0][0], (sQ_stage.stride[0][1], sQ_stage.stride[2])),
+            ),
+        )
+        mQ_slice = cute.domain_offset(
+            ((Int32(0), Int32(0)), q_slice_idx * self.qk_mma_tiler[2]),
+            mQ_qd,
+        )
+        pack_gqa.load_Q(mQ_slice, sQ_pi, gmem_tiled_copy_q, tidx, m_block, seqlen_q)
+        cute.arch.cp_async_commit_group()
+        pipeline_q.sync_object_full.arrive_cp_async_mbarrier(stage)
 
     @cute.jit
     def softmax_step(
@@ -1434,6 +2004,16 @@ class BlackwellFusedMultiHeadAttentionForward:
         cute.arch.fence_view_async_tmem_load()
         s_handle.release()
         if need_apply_mask:
+            index_transform = (
+                (
+                    lambda index_q, index_k: (
+                        index_q // self.qhead_per_kvhead,
+                        index_k,
+                    )
+                )
+                if cutlass.const_expr(self.pack_gqa)
+                else (lambda index_q, index_k: (index_q, index_k))
+            )
             FusedMask.apply_mask_via_causal_local(
                 tTMEM_LOADrS,
                 tTMEM_LOADcS,
@@ -1444,6 +2024,7 @@ class BlackwellFusedMultiHeadAttentionForward:
                 self.is_local,
                 window_size_left,
                 window_size_right,
+                index_transform=index_transform,
             )
         old_row_max = row_max
         row_max = tTMEM_LOADrS.load().reduce(cute.ReductionOp.MAX, row_max, 0)
@@ -1510,9 +2091,9 @@ class BlackwellFusedMultiHeadAttentionForward:
             cute.recast_ptr(tTMEM_STORErP.iterator, dtype=self.qk_acc_dtype),
             tTMEM_STOREcS.shape,
         )
-        cute.copy(tmem_tiled_store, tTMEM_STORErP_, tTMEM_STOREtP)
+        for i in cutlass.range_constexpr(cute.size(tTMEM_STOREtP.shape[2])):
+            cute.copy(tmem_tiled_store, tTMEM_STORErP_[None, None, i], tTMEM_STOREtP[None, None, i])
         cute.arch.fence_view_async_tmem_store()
-
         p_handle.commit()
         acc_scale_ = scale * (old_row_max - row_max_safe)
         acc_scale = cute.math.exp2(acc_scale_, fastmath=True) * 0.5
@@ -1553,7 +2134,7 @@ class BlackwellFusedMultiHeadAttentionForward:
         epi_tile: cute.Tile,
     ) -> pipeline.PipelineConsumer:
         (s_corr_consumer, tStS, tScS) = stats_args
-        (mma_o_consumer, tOtO_staged, cO_staged) = o_args
+        (mma_o_consumer, tOtO_staged) = o_args
         tidx, _, _ = cute.arch.thread_idx()
         thread_idx = tidx % (self.threads_per_warp * len(self.softmax_warp_ids))
 
@@ -1585,60 +2166,32 @@ class BlackwellFusedMultiHeadAttentionForward:
         o_handle = mma_o_consumer.wait_and_advance()
         for iter in cutlass.range(self.iterations_pv, unroll_full=True):
             tOtO = tOtO_staged[(None, None), 0, 0, iter]
-            cO = cO_staged[None, None, iter]
-            tOtO_epi = cute.zipped_divide(tOtO, epi_tile)
-            cO_epi = cute.zipped_divide(cO, epi_tile)
+            corr_tile_size = 16
+            tOcO = cute.make_identity_tensor((self.pv_block_tiler[0], self.pv_block_tiler[1]))
+            tOtO_i = cute.logical_divide(tOtO, cute.make_layout((self.pv_block_tiler[0], corr_tile_size)))
+            tOcO_i = cute.logical_divide(tOcO, cute.make_layout((self.pv_block_tiler[0], corr_tile_size)))
             tmem_load_atom = cute.make_copy_atom(
-                tcgen05.Ld32x32bOp(tcgen05.Repetition(16)),
+                tcgen05.Ld32x32bOp(tcgen05.Repetition(corr_tile_size)),
                 self.pv_acc_dtype,
             )
-            tmem_tiled_load = tcgen05.make_tmem_copy(tmem_load_atom, tOtO_epi)
-            thr_load = tmem_tiled_load.get_slice(thread_idx)
             tmem_store_atom = cute.make_copy_atom(
-                tcgen05.St32x32bOp(tcgen05.Repetition(16)),
+                tcgen05.St32x32bOp(tcgen05.Repetition(corr_tile_size)),
                 self.pv_acc_dtype,
             )
-            tmem_store_atom = tcgen05.make_tmem_copy(tmem_store_atom, tOtO_epi)
-            thr_store = tmem_store_atom.get_slice(thread_idx)
-            tTMEM_LOADtO = thr_load.partition_S(tOtO_epi)
-            tTMEM_LOADcO = thr_load.partition_D(cO_epi)
-            tTMEM_STOREtO = thr_store.partition_D(tOtO_epi)
-            tTMrO = cute.make_rmem_tensor_like(
-                cute.append(
-                    cute.make_layout(tTMEM_LOADcO[None, 0, 0].shape),
-                    cute.make_layout(2, stride=cute.size(tTMEM_LOADcO[None, 0, 0].shape)),
-                ),
-                self.pv_acc_dtype,
-            )
-            tTMEM_LOADtO_0 = tTMEM_LOADtO[None, 0, 0]
-            cute.copy(tmem_tiled_load, tTMEM_LOADtO_0, tTMrO[None, 0])
-            iter_num = cute.size(tTMEM_LOADtO, mode=[1])
-            for i in cutlass.range(1, iter_num, unroll_full=True):
-                tTMEM_LOADtO_i = tTMEM_LOADtO[None, i, 0]
-                cute.copy(tmem_tiled_load, tTMEM_LOADtO_i, tTMrO[None, i % 2])
-                for j in cutlass.range(0, cute.size(tTMrO, mode=[0]), 2, unroll_full=True):
-                    tTMrO[j, (i - 1) % 2], tTMrO[j + 1, (i - 1) % 2] = cute.arch.mul_packed_f32x2(
-                        (tTMrO[j, (i - 1) % 2], tTMrO[j + 1, (i - 1) % 2]),
+            thr_tmem_load = tcgen05.make_tmem_copy(tmem_load_atom, tOtO_i[(None, None), 0]).get_slice(thread_idx)
+            thr_tmem_store = tcgen05.make_tmem_copy(tmem_store_atom, tOtO_i[(None, None), 0]).get_slice(thread_idx)
+            tOtO_t2r = thr_tmem_load.partition_S(tOtO_i[(None, None), None])
+            tOcO_t2r = thr_tmem_load.partition_D(tOcO_i[(None, None), None])
+            tOtO_r2t = thr_tmem_store.partition_D(tOtO_i[(None, None), None])
+            for i in cutlass.range_constexpr(self.pv_block_tiler[1] // corr_tile_size):
+                tOrO_frg = cute.make_fragment(tOcO_t2r[None, 0, 0, i].shape, self.pv_acc_dtype)
+                cute.copy(thr_tmem_load, tOtO_t2r[None, 0, 0, i], tOrO_frg)
+                for j in cutlass.range(0, cute.size(tOrO_frg), 2, unroll_full=True):
+                    tOrO_frg[j], tOrO_frg[j + 1] = cute.arch.mul_packed_f32x2(
+                        (tOrO_frg[j], tOrO_frg[j + 1]),
                         (scale, scale),
                     )
-                tTMEM_STOREtO_prev_i = tTMEM_STOREtO[None, i - 1, 0]
-                cute.copy(tmem_store_atom, tTMrO[None, (i - 1) % 2], tTMEM_STOREtO_prev_i)
-
-            for j in cutlass.range(0, cute.size(tTMrO, mode=[0]), 2, unroll_full=True):
-                tTMrO[j, (iter_num - 1) % 2], tTMrO[j + 1, (iter_num - 1) % 2] = (
-                    cute.arch.mul_packed_f32x2(
-                        (
-                            tTMrO[j, (iter_num - 1) % 2],
-                            tTMrO[j + 1, (iter_num - 1) % 2],
-                        ),
-                        (scale, scale),
-                    )
-                )
-            cute.copy(
-                tmem_store_atom,
-                tTMrO[None, (iter_num - 1) % 2],
-                tTMEM_STOREtO[None, iter_num - 1, 0],
-            )
+                cute.copy(thr_tmem_store, tOrO_frg, tOtO_r2t[None, 0, 0, i])
         cute.arch.fence_view_async_tmem_store()
         o_handle.release()
         return mma_o_consumer, s_corr_consumer
@@ -1653,7 +2206,16 @@ class BlackwellFusedMultiHeadAttentionForward:
     ) -> Tuple[pipeline.PipelineConsumer, pipeline.PipelineProducer]:
         (seqlen_q, scale_output) = value_args
         (sum_consumer, sSum) = sum_args
-        (mma_o_consumer, gO_staged, cO_staged, tOtO_staged) = o_args
+        (
+            mma_o_consumer,
+            mO_qdl,
+            gO_staged,
+            cO_staged,
+            tOtO_staged,
+            current_block_coord,
+            split_idx,
+            mCuSeqlensQ,
+        ) = o_args
         tidx, _, _ = cute.arch.thread_idx()
         thread_idx = tidx % (self.threads_per_warp * len(self.softmax_warp_ids))
         sum_handle = sum_consumer.wait_and_advance()
@@ -1661,14 +2223,12 @@ class BlackwellFusedMultiHeadAttentionForward:
         cute.arch.fence_view_async_shared()
         sum_handle.release()
         scale = scale_output / row_sum
+        packed_seqlen_q = self.get_packed_seqlen_q(seqlen_q)
         o_handle = mma_o_consumer.wait_and_advance()
+        output_hb_coord = self.get_output_hb_coord(current_block_coord, split_idx, mCuSeqlensQ)
         for iter in cutlass.range(self.iterations_pv):
-            gO = gO_staged[None, None, iter]
-            cO = cO_staged[None, None, iter]
             tOtO = tOtO_staged[(None, None), 0, 0, iter]
             tOtO_epi = cute.zipped_divide(tOtO, epi_tile)
-            cO_epi = cute.zipped_divide(cO, epi_tile)
-            gO_epi = cute.zipped_divide(gO, epi_tile)
             tidx, _, _ = cute.arch.thread_idx()
             thread_idx = tidx % (self.threads_per_warp * len(self.softmax_warp_ids))
             tmem_copy_atom = cute.make_copy_atom(
@@ -1677,24 +2237,58 @@ class BlackwellFusedMultiHeadAttentionForward:
             tiled_tmem_load = tcgen05.make_tmem_copy(tmem_copy_atom, tOtO_epi)
             thr_tmem_load = tiled_tmem_load.get_slice(thread_idx)
             tTMEM_LOADtO = thr_tmem_load.partition_S(tOtO_epi)
-            tTMEM_LOADgO = thr_tmem_load.partition_D(gO_epi)
-            tTMEM_LOADcO = thr_tmem_load.partition_D(cO_epi)
+            cO_static = cute.make_identity_tensor((self.pv_block_tiler[0], self.pv_block_tiler[1]))
+            cO_epi_static = cute.zipped_divide(cO_static, epi_tile)
+            tTMEM_LOADcO_static = thr_tmem_load.partition_D(cO_epi_static)
+            tTMrO_shape = tTMEM_LOADcO_static[None, 0, 0].shape
+            if cutlass.const_expr(not self.is_varlen_split_q(mCuSeqlensQ)):
+                gO = gO_staged[None, None, iter]
+                cO = cO_staged[None, None, iter]
+                cO_epi = cute.zipped_divide(cO, epi_tile)
+                gO_epi = cute.zipped_divide(gO, epi_tile)
+                tTMEM_LOADgO = thr_tmem_load.partition_D(gO_epi)
+                tTMEM_LOADcO = thr_tmem_load.partition_D(cO_epi)
+            else:
+                tTMEM_LOADgO = None
+                tTMEM_LOADcO = None
             for i in cutlass.range(cute.size(tTMEM_LOADtO, mode=[1]), unroll_full=True):
                 tTMEM_LOADtO_i = tTMEM_LOADtO[None, i, 0]
-                tTMEM_LOADgO_i = tTMEM_LOADgO[None, i, 0]
-                tTMEM_LOADcO_i = tTMEM_LOADcO[None, i, 0]
-                tTMrO = cute.make_rmem_tensor(tTMEM_LOADcO[None, 0, i].shape, self.pv_acc_dtype)
+                if cutlass.const_expr(not self.is_varlen_split_q(mCuSeqlensQ)):
+                    tTMEM_LOADgO_i = tTMEM_LOADgO[None, i, 0]
+                    tTMEM_LOADcO_i = tTMEM_LOADcO[None, i, 0]
+                else:
+                    tTMEM_LOADgO_i = None
+                    tTMEM_LOADcO_i = None
+                tTMEM_LOADcO_static_i = tTMEM_LOADcO_static[None, i, 0]
+                tTMrO = cute.make_fragment(tTMrO_shape, self.pv_acc_dtype)
                 cute.copy(tiled_tmem_load, tTMEM_LOADtO_i, tTMrO)
                 for j in cutlass.range(0, cute.size(tTMrO), 2, unroll_full=True):
                     tTMrO[j], tTMrO[j + 1] = cute.arch.mul_packed_f32x2(
                         (tTMrO[j], tTMrO[j + 1]),
                         (scale, scale),
                     )
-                tSMrO = cute.make_rmem_tensor(tTMrO.shape, self.o_dtype)
-                o_vec = tTMrO.load()
-                tSMrO.store(o_vec.to(self.o_dtype))
-                if cute.elem_less(tTMEM_LOADcO_i[0][0], seqlen_q):
-                    cute.autovec_copy(tSMrO, tTMEM_LOADgO_i)
+                tSMrO = cute.make_fragment(tTMrO_shape, self.o_dtype)
+                for j in cutlass.range(cute.size(tTMrO), unroll_full=True):
+                    tSMrO[j] = tTMrO[j].to(self.o_dtype)
+                if cutlass.const_expr(self.pack_gqa):
+                    for j in cutlass.range(cute.size(tSMrO), unroll_full=True):
+                        coord = tTMEM_LOADcO_static_i[j]
+                        packed_row = current_block_coord[0] * self.pv_block_tiler[0] + coord[0]
+                        q_idx = packed_row // self.qhead_per_kvhead
+                        qhead_offset = packed_row - q_idx * self.qhead_per_kvhead
+                        global_col = coord[1] + iter * self.pv_block_tiler[1]
+                        if cute.elem_less(q_idx, seqlen_q):
+                            mO_qdl[(qhead_offset, q_idx), global_col, output_hb_coord] = tSMrO[j]
+                else:
+                    if cutlass.const_expr(self.is_varlen_split_q(mCuSeqlensQ)):
+                        for j in cutlass.range(cute.size(tSMrO), unroll_full=True):
+                            coord = tTMEM_LOADcO_static_i[j]
+                            q_idx = current_block_coord[0] * self.pv_block_tiler[0] + coord[0]
+                            global_col = coord[1] + iter * self.pv_block_tiler[1]
+                            if cute.elem_less(q_idx, packed_seqlen_q):
+                                mO_qdl[q_idx, global_col, output_hb_coord] = tSMrO[j]
+                    elif cute.elem_less(tTMEM_LOADcO_i[0][0], packed_seqlen_q):
+                        cute.autovec_copy(tSMrO, tTMEM_LOADgO_i)
         o_handle.release()
         return mma_o_consumer, sum_consumer
 
@@ -1707,6 +2301,7 @@ class BlackwellFusedMultiHeadAttentionForward:
         sSum,
         sum_producer,
         current_block_coord,
+        split_idx,
         seqlen_q,
         cum_seqlen_q,
         cuseqlen_q,
@@ -1720,16 +2315,24 @@ class BlackwellFusedMultiHeadAttentionForward:
         sum_handle.commit()
 
         if cutlass.const_expr(mLSE is not None):
-            q_idx = current_block_coord[0] * self.cta_tiler[0] + tidx
-            hb_idx = (
-                (current_block_coord[2][0], Int32(0))
-                if cutlass.const_expr(cum_seqlen_q is not None)
-                else current_block_coord[2]
-            )
+            packed_q_idx = current_block_coord[0] * self.cta_tiler[0] + tidx
             lse_value = scale_softmax * row_max + cute.math.log(row_sum, fastmath=True)
-            if cute.elem_less(q_idx, seqlen_q):
-                global_q_idx = (
-                    q_idx + cuseqlen_q if cutlass.const_expr(cum_seqlen_q is not None) else q_idx
-                )
-                mLSE[global_q_idx, hb_idx] = lse_value
+            if cutlass.const_expr(not self.pack_gqa):
+                q_idx = packed_q_idx
+                hb_idx = self.get_output_hb_coord(current_block_coord, split_idx, cum_seqlen_q)
+                if cute.elem_less(q_idx, seqlen_q):
+                    global_q_idx = (
+                        q_idx + cuseqlen_q if cutlass.const_expr(cum_seqlen_q is not None) else q_idx
+                    )
+                    mLSE[global_q_idx, hb_idx] = lse_value
+            else:
+                q_idx = Int32(0)
+                qhead_offset = Int32(0)
+                if cute.elem_less(packed_q_idx, self.get_packed_seqlen_q(seqlen_q)):
+                    q_idx = packed_q_idx // self.qhead_per_kvhead
+                    qhead_offset = packed_q_idx - q_idx * self.qhead_per_kvhead
+                    global_q_idx = (
+                        q_idx + cuseqlen_q if cutlass.const_expr(cum_seqlen_q is not None) else q_idx
+                    )
+                    mLSE[(qhead_offset, global_q_idx), self.get_output_hb_coord(current_block_coord, split_idx, cum_seqlen_q)] = lse_value
         return sum_producer
